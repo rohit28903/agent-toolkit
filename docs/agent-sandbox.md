@@ -93,7 +93,7 @@ kata_runtime: "kata-fc"       # kata-fc | kata-qemu | both
 
 ```yaml
 # env/<name>/global_config.yaml
-kata_version: "3.32.0"        # kata-deploy Helm chart version
+kata_version: "4.2.0"         # kata-deploy Helm chart version (enterprise-ai-solutions default)
 ```
 
 Kata is an **add-on to Agent Sandbox**: the `SandboxTemplate` it publishes needs
@@ -214,6 +214,116 @@ sudo dmsetup remove containerd-thinpool
 sudo rm -rf /var/lib/containerd/devmapper
 # remove the "kata devmapper snapshotter (managed)" block from /etc/containerd/config.toml, then:
 sudo systemctl restart containerd
+```
+
+---
+
+## Confidential Sandboxes with Intel® TDX
+
+A Kata sandbox has its own guest kernel, but the host and the cluster admin can still read its memory. A **TDX
+sandbox** runs in an **Intel® TDX Trust Domain**: a VM whose memory the CPU encrypts, so the host can't read the
+sandbox's memory. Inside the TD, the image is pulled by the guest itself, and `kubectl exec` / `kubectl logs` are
+refused by the guest's agent policy. The requests that reach the sandbox through the router, and its answers, are
+**not** protected yet: they travel as plain HTTP through the host (see [Limits](#limits)).
+
+TDX sandboxes are an add-on to Agent Sandbox and need three enterprise-ai-solutions components: `kata_containers`
+with a confidential runtime, `kyverno`, and `confidential_containers`, which publishes the **confidential-runtime
+contract**: ConfigMap `kube-system/confidential-runtime` and the admission policies. Without TDX hardware, the
+same flow runs in a normal VM with `kata-qemu-coco-dev` (for testing: **no memory protection**).
+
+### Enable it
+
+```yaml
+# env/<name>/global_config.yaml
+kata_containers_enabled: true
+kata_runtime: "kata-qemu"
+kata_confidential_runtime: "kata-qemu-tdx"      # or kata-qemu-coco-dev for testing
+kyverno_enabled: true
+confidential_containers_enabled: true
+# Behind a load-balanced proxy (its name resolves to changing addresses), give its range:
+# agent_sandbox_tdx_proxy_cidrs: ["10.1.192.0/24"]
+```
+
+Install the platform components first, then Agent Sandbox (`install agent-toolkit`, or
+`install agent_sandbox --only`). The TDX template is applied only when the contract ConfigMap exists; otherwise
+the run says so and skips it.
+
+### What gets installed
+
+| Resource | Kind | Namespace |
+|---|---|---|
+| `agent-sandbox-tdx`, labelled `confidential.intel.com/enforce=true` (the contract's policies apply) and Pod Security `restricted` | Namespace | — |
+| `tdx-sandbox-template`: runtime class and initdata copied from the contract ConfigMap, `imagePullPolicy: Always`, 1 CPU / 1 Gi limit, `/scratch` (a RAM disk inside the TD) | SandboxTemplate CR | `agent-sandbox-tdx` |
+| `tdx-pool` (size 1, `updateStrategy: Recreate`): when the template or the contract changes, idle sandboxes are replaced at once; claimed ones keep the contract they started with until they end. The pod spec carries the contract digest (`CONFIDENTIAL_INITDATA_DIGEST`) because the warm pool compares pod specs, not annotations | SandboxWarmPool CR | `agent-sandbox-tdx` |
+| `tdx-sandbox-network`, for every pod in the namespace: ingress only from the sandbox-router; egress to public addresses, DNS, the `https_proxy` host and the contract's KBS (`kbsAddress`). The template carries the same rules, so the controller leaves the pod on cluster DNS and its copy, `tdx-sandbox-template-network-policy`, applies them to the template's pods; this one also covers any other pod in the namespace | NetworkPolicy | `agent-sandbox-tdx` |
+
+The router and the controller already work across namespaces; nothing changes in `agent-sandbox-system`.
+
+### Use it from the SDK
+
+The warm pool and the namespace change:
+
+```python
+sandbox = client.create_sandbox(
+    warmpool="tdx-pool",
+    namespace="agent-sandbox-tdx",
+)
+sandbox.connector.session.headers["Authorization"] = f"Bearer {token}"  # see Router token
+try:
+    print(sandbox.commands.run("python3 -c 'print(6*7)'").stdout)
+finally:
+    sandbox.terminate()
+```
+
+### Verification
+
+```bash
+./es_auto_installer.sh validate agent_sandbox --only     # checks the template still matches the contract
+kubectl get sandboxtemplate,sandboxwarmpool,pod -n agent-sandbox-tdx
+kubectl get pod -n agent-sandbox-tdx -l sandbox=tdx \
+  -o jsonpath='{.items[0].spec.runtimeClassName}{"\n"}'   # kata-qemu-tdx (or kata-qemu-coco-dev)
+```
+
+`kubectl exec` into a TDX sandbox fails with `ExecProcessRequest is blocked by policy`; that's expected.
+
+### Limits
+
+| Limit | Why / what to do |
+|---|---|
+| **Cost per sandbox** | Each TD reserves 2 GiB + 1 CPU on top of its requests (RuntimeClass overhead), and the number of TDs per node is capped by the TDX key slots. Size `agent_sandbox_tdx_warm_pool_size` accordingly |
+| **The image lives in TD memory** | The TD unpacks the image into its own RAM (the python runtime image takes about 530 MiB). TD memory is 2 GiB + `agent_sandbox_tdx_memory_limit`; raise the limit for bigger images |
+| **TDX protects memory, not I/O** | What the sandbox keeps in memory and on `/scratch` is encrypted. What it sends or receives (router requests and answers, its own network traffic, the image pull) passes through memory the host shares and can read: use TLS for anything sensitive |
+| **No `kubectl exec`, `logs`, `cp`, `port-forward`** | Blocked by the guest's agent policy (port-forward isn't supported by Kata). Use the sandbox API through the router |
+| **No volumes from the host** | PVCs, hostPath and NFS aren't shared into a TD, and the contract rejects them. `/scratch` is a RAM disk inside the TD (`emptyDir` `medium: Memory`), lost when the sandbox ends |
+| **`/scratch` uses the sandbox's memory** | In a TD every file the code writes lives in the TD's memory (`/scratch` and `/tmp` alike). The first time the files and the workload together pass `agent_sandbox_tdx_memory_limit`, the TD's kernel stops the largest process (the sandbox server or the code it runs); the sandbox then restarts within seconds with its files kept, and what it held in memory is lost. After that, the kept files count only against the TD's memory, and `/scratch` holds at most about half of it (the guest's tmpfs default; past that, writes fail with "no space left"). Raise the limit for file-heavy work. A disk-backed `emptyDir` isn't used: Kata creates its encrypted disk as large as the node's filesystem, and the filesystem metadata it writes (~800 MiB for a 900 GB disk) counts against the `sizeLimit`, so the sandbox is evicted long before its files reach the limit |
+| **The KBS is allowed by the contract's `kbsAddress`** | A TD attests to the KBS over the pod network. An in-cluster KBS (`https://<service>.<namespace>.svc…`) is allowed as that Service's pods and target port, a private IP address as that address and port; public addresses are allowed anyway. A KBS behind a private host name needs its range in `agent_sandbox_tdx_extra_egress_cidrs`. Re-run `install agent_sandbox` after the contract's KBS changes (the warm pool follows the new contract anyway) |
+| **Image pull goes through the pod network** | The TD pulls its own image through `https_proxy`. A private registry or other private addresses need `agent_sandbox_tdx_extra_egress_cidrs` |
+| **Proxy allowed by address** | NetworkPolicies can't name hosts, so the proxy is allowed by IP. **Set `agent_sandbox_tdx_proxy_cidrs`** to the proxy's range (ask the network team). Without it, the install allows every address the name returned over `agent_sandbox_tdx_proxy_lookups` lookups, plus the addresses an earlier install allowed (the list only grows). This is **best effort**: a load-balanced name can return one address only rarely and lookups miss it (seen with `proxy-dmz.intel.com`, an alias of the load-balanced `proxy-dmz.iglb.intel.com`). Install and `validate` print a WARNING in that mode, and `validate` also warns when a lookup now returns an address outside the rule. To drop addresses that are no longer used, set `agent_sandbox_tdx_proxy_cidrs` or delete `tdx-sandbox-network` and re-run the install |
+| **Sandbox code can use the proxy** | The guest pull shares the pod's network, so the proxy rule also lets code in a TDX sandbox reach the internet (and whatever else the proxy forwards to) through the proxy. The other templates allow public addresses only, which on a proxy-only network means no internet. To narrow it, restrict what the proxy allows from these addresses, or point the TDs at an in-cluster pull proxy that only reaches the registry |
+| **Cluster DNS** | TDX sandboxes use the cluster DNS (the other templates get public resolvers only), because the TD has to resolve the proxy and registry names. Code in the sandbox can look up cluster names but can't connect to private addresses |
+| **Traffic to the sandbox is not encrypted** | Router → sandbox is plain HTTP through the host, so the host and the cluster admin can read the commands sent to a sandbox and its output. TLS that ends inside the TD needs keys released after attestation (not set up yet) |
+| **Attestation** | Not set up yet: nothing proves to a secret store that a sandbox is a genuine TD before it gets secrets. Don't hand TDX sandboxes secrets that must be hidden from the cluster admin |
+| **Contract changes** | If the contract is reinstalled with changed settings (new initdata), re-run `install agent_sandbox`; `validate` reports a stale template |
+
+### Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| Run says "skipping the TDX SandboxTemplate" | ConfigMap `kube-system/confidential-runtime` missing: install `confidential_containers` first |
+| TDX pod `CrashLoopBackOff`, event `[CDH] ... Image Pull error ... error sending request` | The TD can't reach the registry. Check `https_proxy` (kata-deploy passes it to the guest); that `kubectl get pod -n agent-sandbox-tdx -o jsonpath='{..dnsPolicy}'` is `ClusterFirst`; that the proxy's current address (`getent ahostsv4 <proxy host>`) is in `kubectl get netpol tdx-sandbox-network -n agent-sandbox-tdx -o yaml` (if not, set `agent_sandbox_tdx_proxy_cidrs`); and add private registry CIDRs to `agent_sandbox_tdx_extra_egress_cidrs` |
+| `validate` warns "resolves outside the sandbox egress rule" | The proxy name moved to an address the rule doesn't allow: set `agent_sandbox_tdx_proxy_cidrs` to the proxy's range and re-run `install agent_sandbox` |
+| Warm pool has no pod; events say `denied request` | A policy of the contract rejected the pod: the event names the rule (e.g. stale initdata → re-run `install agent_sandbox`) |
+| `validate` fails "doesn't match the confidential-runtime contract" | The contract changed after the template was applied: re-run `install agent_sandbox` |
+| SDK call times out | The router can't reach the pod, or the TD is still booting (10–20 s): `kubectl get pod -n agent-sandbox-tdx` |
+| Sandbox restarted, last state `Error` (exit code 137) after heavy file use | Out of memory inside the TD (it shows as `Error`, not `OOMKilled`, because the kill happens in the guest): files in `/scratch` count as memory. Raise `agent_sandbox_tdx_memory_limit` |
+
+### Cleanup
+
+`teardown agent_sandbox` deletes the `agent-sandbox-tdx` namespace and waits until its TD pods are gone, so the Kata
+teardown (which refuses while Kata pods run) can follow. By hand:
+
+```bash
+kubectl delete namespace agent-sandbox-tdx
 ```
 
 ---
@@ -722,6 +832,20 @@ kata_sandbox_template_name: "kata-sandbox-template"
 kata_warm_pool_size: 1
 ```
 
+Intel TDX sandbox settings (`roles/agent_sandbox/defaults/main.yaml`):
+```yaml
+agent_sandbox_tdx_namespace: "agent-sandbox-tdx"
+agent_sandbox_tdx_template_name: "tdx-sandbox-template"
+agent_sandbox_tdx_warm_pool_name: "tdx-pool"
+agent_sandbox_tdx_warm_pool_size: 1
+agent_sandbox_tdx_cpu_limit: "1"
+agent_sandbox_tdx_memory_limit: "1Gi"     # the workload and its /scratch files
+agent_sandbox_tdx_dns_cidrs: ["169.254.25.10/32"]
+agent_sandbox_tdx_proxy_cidrs: []        # the https_proxy's range; set it behind a load-balanced proxy
+agent_sandbox_tdx_proxy_lookups: 30      # used when proxy_cidrs is empty
+agent_sandbox_tdx_extra_egress_cidrs: []
+```
+
 ### Deployment Script
 
 - **Role**: `roles/agent_sandbox/tasks/install.yaml` (Intel® Agent Toolkit)
@@ -731,6 +855,7 @@ kata_warm_pool_size: 1
 
 - **Default SandboxTemplate**: `charts/agent-sandbox/default-templates.yaml`
 - **Kata SandboxTemplate**: `charts/agent-sandbox/kata-templates.yaml`
+- **TDX SandboxTemplate**: `charts/agent-sandbox/tdx-templates.yaml` (applied by `roles/agent_sandbox/tasks/tdx.yaml`)
 - **kata-deploy chart values**: `core/helm-charts/kata-deploy/values.yaml`
 
 ---

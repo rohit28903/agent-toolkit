@@ -1,0 +1,389 @@
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+---
+# =============================================================================
+# Agent Sandbox — Intel® TDX sandboxes
+# =============================================================================
+# A SandboxTemplate and warm pool whose pods run in confidential VMs, in their
+# own namespace. Everything confidential comes from the confidential-runtime
+# contract that enterprise-ai-solutions publishes (confidential_containers):
+# the ConfigMap kube-system/confidential-runtime gives the runtime class and
+# initdata, and its admission policies enforce them in namespaces labelled
+# with the contract's namespaceLabel.
+# =============================================================================
+
+- name: "agent_sandbox | TDX | Get the confidential-runtime contract"
+  kubernetes.core.k8s_info:
+    kind: ConfigMap
+    namespace: kube-system
+    name: "{{ agent_sandbox_tdx_contract_configmap }}"
+  register: _tdx_contract
+
+- name: "agent_sandbox | TDX | No contract — skipping TDX sandboxes"
+  ansible.builtin.debug:
+    msg: >-
+      confidential_containers_enabled is true but ConfigMap kube-system/{{ agent_sandbox_tdx_contract_configmap }}
+      does not exist (install confidential_containers first) — skipping the TDX SandboxTemplate and warm pool.
+  when: _tdx_contract.resources | length == 0
+
+- name: "agent_sandbox | TDX | Apply TDX SandboxTemplate and warm pool"
+  when: _tdx_contract.resources | length > 0
+  vars:
+    _c: "{{ _tdx_contract.resources[0].data }}"
+  block:
+    - name: "agent_sandbox | TDX | Read the contract"
+      ansible.builtin.set_fact:
+        _tdx_runtime_class: "{{ _c.runtimeClass }}"
+        _tdx_initdata: "{{ _c.initdata }}"
+        _tdx_create_timeout: "{{ _c.createContainerTimeout | default('1800') }}"
+        _tdx_ns_label: "{{ dict([_c.namespaceLabel.split('=', 1)]) }}"
+
+    # The TD's attestation agent reaches the KBS over the pod network. An in-cluster KBS
+    # (https://<service>.<namespace>.svc...) or a private address is otherwise blocked:
+    # allow only the KBS (its Service's pods and target port, or that one address).
+    - name: "agent_sandbox | TDX | Find the KBS the contract names"
+      vars:
+        _url: "{{ _c.kbsAddress | default('', true) }}"
+        _host: "{{ (_url | urlsplit('hostname')) if _url | length > 0 else '' }}"
+      ansible.builtin.set_fact:
+        _tdx_kbs_host: "{{ _host | default('', true) }}"
+        _tdx_kbs_port: "{{ ((_url | urlsplit('port')) or (443 if _url is match('https:') else 80)) if _url | length > 0 else 0 }}"
+        _tdx_kbs_svc: "{{ _host.split('.')[:2] if (_host | default('', true)) is search('^[^.]+\\.[^.]+\\.svc(\\.|$)') else [] }}"
+        _tdx_kbs_rule: {}
+
+    - name: "agent_sandbox | TDX | Get the in-cluster KBS Service"
+      kubernetes.core.k8s_info:
+        kind: Service
+        namespace: "{{ _tdx_kbs_svc[1] }}"
+        name: "{{ _tdx_kbs_svc[0] }}"
+      register: _tdx_kbs_service
+      when: _tdx_kbs_svc | length == 2
+
+    - name: "agent_sandbox | TDX | KBS egress rule (in-cluster: its pods and target port)"
+      vars:
+        _svc_spec: "{{ (_tdx_kbs_service.resources | default([]) | first | default({})).spec | default({}) }}"
+        _svc_port: "{{ _svc_spec.ports | default([]) | selectattr('port', 'eq', _tdx_kbs_port | int) | first | default({}) }}"
+      ansible.builtin.set_fact:
+        _tdx_kbs_rule:
+          to:
+            - namespaceSelector:
+                matchLabels: {kubernetes.io/metadata.name: "{{ _tdx_kbs_svc[1] }}"}
+              podSelector:
+                matchLabels: "{{ _svc_spec.selector }}"
+          ports:
+            - {protocol: TCP, port: "{{ _svc_port.targetPort | default(_svc_port.port) }}"}
+      when:
+        - _tdx_kbs_svc | length == 2
+        - _svc_spec.selector | default({}) | length > 0
+        - _svc_port | length > 0
+
+    - name: "agent_sandbox | TDX | KBS egress rule (a private address)"
+      ansible.builtin.set_fact:
+        _tdx_kbs_rule:
+          to: [{ipBlock: {cidr: "{{ _tdx_kbs_host }}/32"}}]
+          ports: [{protocol: TCP, port: "{{ _tdx_kbs_port | int }}"}]
+      when:
+        - _tdx_kbs_host is match('^(10\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.)[0-9.]+$')
+
+    - name: "agent_sandbox | TDX | Warn when the in-cluster KBS can't be allowed"
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: the contract's KBS {{ _c.kbsAddress }} is in-cluster, but Service
+          {{ _tdx_kbs_svc[1] }}/{{ _tdx_kbs_svc[0] }} with port {{ _tdx_kbs_port }} and a pod selector wasn't found:
+          TDX sandboxes can't reach the KBS, so they can't attest and (with the contract's attestation at start)
+          can't start. Install the KBS (trustee), then re-run.
+      when:
+        - _tdx_kbs_svc | length == 2
+        - _tdx_kbs_rule | length == 0
+
+    # Only <svc>.<ns>.svc[.cluster.local] names and private IPv4 addresses get a rule. A KBS that the TD reaches
+    # directly in another form (a short in-cluster name, a ClusterIP, a name no_proxy sends directly) is blocked
+    # <service>.<namespace> without .svc: in-cluster when that Service exists (the proxy can't resolve it)
+    - name: "agent_sandbox | TDX | Look for an in-cluster Service behind a short KBS name"
+      kubernetes.core.k8s_info:
+        kind: Service
+        namespace: "{{ _tdx_kbs_host.split('.')[1] }}"
+        name: "{{ _tdx_kbs_host.split('.')[0] }}"
+      register: _tdx_kbs_short_svc
+      failed_when: false
+      when:
+        - _tdx_kbs_host | length > 0
+        - _tdx_kbs_svc | length != 2
+        - _tdx_kbs_rule | length == 0
+        - _tdx_kbs_host.split('.') | length == 2
+
+    - name: "agent_sandbox | TDX | Decide whether the TDs reach the KBS directly or through the proxy"
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - |
+            import re, sys
+            import ipaddress
+            host, no_proxy, proxy, in_cluster = sys.argv[1:5]
+            entries = [e.strip() for e in no_proxy.split(",") if e.strip()]
+            # the sandbox policy allows public addresses; private / link-local ones only with a rule
+            blocked_nets = [ipaddress.ip_network(n) for n in
+                            ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16")]
+            try:
+                ip = ipaddress.ip_address(host)
+            except ValueError:
+                ip = None
+            if ip is not None:
+                print("blocked" if any(ip in n for n in blocked_nets) else "ok")
+            elif in_cluster == "yes" or "." not in host or re.search(r"\.(svc|local)(\.|$)", host):
+                print("blocked")   # in-cluster names resolve to cluster (private) addresses
+            elif not proxy or any(host == e.lstrip(".") or host.endswith(e if e.startswith(".") else "." + e)
+                                  for e in entries):
+                print("maybe")     # reached directly: works only if the name resolves to a public address
+            else:
+                print("ok")        # through the proxy
+          - "{{ _tdx_kbs_host }}"
+          - "{{ no_proxy | default('', true) }}"
+          - "{{ https_proxy | default('', true) }}"
+          - "{{ 'yes' if (_tdx_kbs_short_svc.resources | default([]) | length > 0) else 'no' }}"
+      register: _tdx_kbs_route
+      changed_when: false
+      when:
+        - _tdx_kbs_host | length > 0
+        - _tdx_kbs_svc | length != 2
+        - _tdx_kbs_rule | length == 0
+
+    - name: "agent_sandbox | TDX | Warn when the KBS is blocked for the sandboxes"
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: no egress rule was built for the contract's KBS {{ _c.kbsAddress }}, and it is an in-cluster or
+          private address, which the TDX sandboxes' NetworkPolicy blocks. Rules are built only for an in-cluster
+          Service named <service>.<namespace>.svc[.cluster.local] and for a private IPv4 address. As it is, TDX
+          sandboxes can't reach the KBS, so they can't attest and (with the contract's attestation at start) can't
+          start. Use the Service's full name in kbs_address, or allow its range with agent_sandbox_tdx_extra_egress_cidrs.
+      when:
+        - _tdx_kbs_route is not skipped
+        - _tdx_kbs_route.stdout | default('') == 'blocked'
+
+    - name: "agent_sandbox | TDX | Warn when the KBS may be blocked for the sandboxes"
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: TDX sandboxes reach the contract's KBS {{ _c.kbsAddress }} directly (not through the proxy). Their
+          NetworkPolicy allows that only if the name resolves to a public address. If it resolves to a private one,
+          allow it with agent_sandbox_tdx_extra_egress_cidrs, or the sandboxes can't attest and (with the contract's
+          attestation at start) can't start.
+      when:
+        - _tdx_kbs_route is not skipped
+        - _tdx_kbs_route.stdout | default('') == 'maybe'
+
+    - name: "agent_sandbox | TDX | Check the confidential RuntimeClass exists"
+      kubernetes.core.k8s_info:
+        api_version: node.k8s.io/v1
+        kind: RuntimeClass
+        name: "{{ _tdx_runtime_class }}"
+      register: _tdx_rc
+      failed_when: _tdx_rc.resources | length == 0
+
+    # The namespace label opts it in: the contract's policies then admit only confidential pods
+    - name: "agent_sandbox | TDX | Create namespace"
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ agent_sandbox_tdx_namespace }}"
+            labels: >-
+              {{ _tdx_ns_label
+                 | combine({'pod-security.kubernetes.io/enforce': 'restricted',
+                            'pod-security.kubernetes.io/warn': 'restricted'}
+                           if (enforce_pss | default(true) | bool) else {}) }}
+
+    # The TD pulls its image itself, over the pod network, through the proxy
+    # (and reaches the KBS, allowed above)
+    # (kata-deploy passes https_proxy to the guest): the sandbox needs DNS and the
+    # proxy, not only public addresses. The same rules go to two places:
+    # - the template's own networkPolicy: with it, the controller leaves the pod's DNS
+    #   alone (without it, it forces the public resolvers 8.8.8.8 / 1.1.1.1, which
+    #   can't resolve an internal proxy name);
+    # - a NetworkPolicy for every pod in the namespace. The controller's own copy of the
+    #   template rules selects only pods with the template label (warm-pool pods carry it
+    #   since agent-sandbox v1.0.10); this one also covers any other pod in the namespace.
+    #   A pod gets the union of the policies that select it; both hold the same rules.
+    #
+    # The proxy is allowed by address (NetworkPolicy has no host names):
+    # agent_sandbox_tdx_proxy_cidrs if set. Otherwise (best effort) every address its
+    # name returned over several lookups, plus the proxy addresses the existing rule
+    # already allows: a load-balanced name switches between addresses and may return
+    # one only rarely, so a re-run never drops an address an earlier run found.
+    - name: "agent_sandbox | TDX | Proxy settings"
+      ansible.builtin.set_fact:
+        _tdx_proxy_auto: "{{ https_proxy | default('') | length > 0 and agent_sandbox_tdx_proxy_cidrs | length == 0 }}"
+        _tdx_proxy_port: "{{ ((https_proxy | default('http://x:3128') | urlsplit('port')) or 3128) | int }}"
+
+    - name: "agent_sandbox | TDX | Resolve the proxy for the TD's image pull"
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ role_path }}/files/tdx_resolve_proxy.py"
+          - "{{ https_proxy | urlsplit('hostname') }}"
+          - "{{ agent_sandbox_tdx_proxy_lookups | string }}"
+      register: _tdx_proxy_ips
+      changed_when: false
+      failed_when: false
+      when: _tdx_proxy_auto | bool
+
+    - name: "agent_sandbox | TDX | Get the existing sandbox NetworkPolicy"
+      kubernetes.core.k8s_info:
+        api_version: networking.k8s.io/v1
+        kind: NetworkPolicy
+        namespace: "{{ agent_sandbox_tdx_namespace }}"
+        name: tdx-sandbox-network
+      register: _tdx_old_netpol
+      when: _tdx_proxy_auto | bool
+
+    - name: "agent_sandbox | TDX | Proxy addresses for the sandbox egress rule"
+      vars:
+        _found: "{{ _tdx_proxy_ips.stdout_lines | default([]) | map('regex_replace', '$', '/32') | list }}"
+        _kept: >-
+          {{ ((_tdx_old_netpol.resources | default([]) | first | default({})).spec | default({})).egress | default([])
+             | selectattr('ports', 'defined')
+             | selectattr('ports', 'contains', {'protocol': 'TCP', 'port': _tdx_proxy_port | int})
+             | map(attribute='to') | flatten | map(attribute='ipBlock.cidr') | list }}
+      ansible.builtin.set_fact:
+        _tdx_proxy_found: "{{ _found }}"
+        _tdx_proxy_kept: "{{ _kept | difference(_found) }}"
+        _tdx_proxy_cidrs: >-
+          {{ (_found + _kept) | unique | sort | list if _tdx_proxy_auto | bool else agent_sandbox_tdx_proxy_cidrs }}
+
+    - name: "agent_sandbox | TDX | Warn that the proxy addresses were looked up (best effort)"
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: agent_sandbox_tdx_proxy_cidrs is not set, so the proxy is allowed by looking its
+          name up (best effort): {{ agent_sandbox_tdx_proxy_lookups }} lookups found
+          {{ (_tdx_proxy_found | join(', ')) or 'nothing' }}{{ ('; kept from the earlier install: '
+          ~ (_tdx_proxy_kept | join(', '))) if _tdx_proxy_kept | length > 0 else '' }}.
+          {{ ('The name is an alias of ' ~ (_tdx_proxy_ips.stderr | split('alias-of ') | last | split | first)
+              ~ ', which usually means a load balancer that can answer with addresses not seen here. ')
+             if 'alias-of ' in (_tdx_proxy_ips.stderr | default('')) else '' }}TDs that get an address
+          missing from the rule can't pull their images. Set agent_sandbox_tdx_proxy_cidrs to the proxy's
+          address range (ask the network team).
+      when:
+        - _tdx_proxy_auto | bool
+        - _tdx_proxy_cidrs | length > 0
+
+    - name: "agent_sandbox | TDX | Warn when the proxy can't be allowed"
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: https_proxy is set but {{ https_proxy | urlsplit('hostname') }} did not resolve, so the
+          sandbox egress rule doesn't allow it: TDX sandboxes can't pull their images and the warm pool
+          won't become ready. Set agent_sandbox_tdx_proxy_cidrs to the proxy's address range.
+      when:
+        - https_proxy | default('') | length > 0
+        - _tdx_proxy_cidrs | length == 0
+
+    - name: "agent_sandbox | TDX | Sandbox network rules (router in; public, DNS and proxy out)"
+      vars:
+        _public:
+          to:
+            - ipBlock: {cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]}
+            - ipBlock: {cidr: "::/0", except: ["fc00::/7", "fe80::/10"]}
+        _dns:
+          to: >-
+            {{ [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'kube-system'}},
+                 'podSelector': {'matchLabels': {'k8s-app': 'kube-dns'}}}]
+               + (agent_sandbox_tdx_dns_cidrs | map('community.general.dict_kv', 'cidr')
+                  | map('community.general.dict_kv', 'ipBlock') | list) }}
+          ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+        _proxy:
+          to: "{{ _tdx_proxy_cidrs | map('community.general.dict_kv', 'cidr') | map('community.general.dict_kv', 'ipBlock') | list }}"
+          ports: [{protocol: TCP, port: "{{ _tdx_proxy_port | int }}"}]
+        _extra:
+          to: "{{ agent_sandbox_tdx_extra_egress_cidrs | map('community.general.dict_kv', 'cidr') | map('community.general.dict_kv', 'ipBlock') | list }}"
+      ansible.builtin.set_fact:
+        _tdx_network_policy:
+          ingress:
+            - from:
+                - namespaceSelector:
+                    matchLabels: {kubernetes.io/metadata.name: "{{ agent_sandbox_namespace }}"}
+                  podSelector:
+                    matchLabels: {app: sandbox-router}
+          egress: >-
+            {{ [_public, _dns]
+               + ([_proxy] if _tdx_proxy_cidrs | length > 0 else [])
+               + ([_extra] if agent_sandbox_tdx_extra_egress_cidrs | length > 0 else [])
+               + ([_tdx_kbs_rule] if _tdx_kbs_rule | length > 0 else []) }}
+
+    - name: "agent_sandbox | TDX | Sandbox NetworkPolicy (every pod in the namespace)"
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: networking.k8s.io/v1
+          kind: NetworkPolicy
+          metadata:
+            name: tdx-sandbox-network
+            namespace: "{{ agent_sandbox_tdx_namespace }}"
+            labels:
+              app.kubernetes.io/managed-by: agentic-ai-stack
+          spec: "{{ {'podSelector': {}, 'policyTypes': ['Ingress', 'Egress']} | combine(_tdx_network_policy) }}"
+
+    - name: "agent_sandbox | TDX | Read tdx-templates.yaml"
+      ansible.builtin.slurp:
+        src: "{{ role_path }}/../../charts/agent-sandbox/tdx-templates.yaml"
+      register: _tdx_template_src
+
+    - name: "agent_sandbox | TDX | Apply TDX SandboxTemplate"
+      kubernetes.core.k8s:
+        state: present
+        definition: >-
+          {{ _tdx_template_src['content'] | b64decode
+             | replace('TDX_NAMESPACE', agent_sandbox_tdx_namespace)
+             | replace('TDX_TEMPLATE_NAME', agent_sandbox_tdx_template_name)
+             | replace('TDX_RUNTIME_CLASS', _tdx_runtime_class)
+             | replace('TDX_CONTRACT_DIGEST', _c.initdataDigest)
+             | replace('TDX_INITDATA', _tdx_initdata)
+             | replace('TDX_CREATE_TIMEOUT', _tdx_create_timeout)
+             | replace('TDX_IMAGE', agent_sandbox_python_runtime_image)
+             | replace('TDX_CPU_LIMIT', agent_sandbox_tdx_cpu_limit)
+             | replace('TDX_MEMORY_LIMIT', agent_sandbox_tdx_memory_limit)
+             | from_yaml
+             | combine({'spec': {'networkPolicy': _tdx_network_policy}}, recursive=True) }}
+
+    - name: "agent_sandbox | TDX | Create TDX SandboxWarmPool"
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: extensions.agents.x-k8s.io/v1beta1
+          kind: SandboxWarmPool
+          metadata:
+            name: "{{ agent_sandbox_tdx_warm_pool_name }}"
+            namespace: "{{ agent_sandbox_tdx_namespace }}"
+            labels:
+              app: "{{ agent_sandbox_tdx_warm_pool_name }}"
+          spec:
+            replicas: "{{ agent_sandbox_tdx_warm_pool_size | int }}"
+            sandboxTemplateRef:
+              name: "{{ agent_sandbox_tdx_template_name }}"
+            # Replace idle sandboxes as soon as the template (or, through the digest in
+            # the pod spec, the contract) changes; claimed sandboxes are never touched
+            updateStrategy:
+              type: Recreate
+      when: agent_sandbox_tdx_warm_pool_size | int > 0
+
+    # Booting a TD and pulling the image inside it takes longer than a normal pod
+    - name: "agent_sandbox | TDX | Wait for the TDX warm pool"
+      kubernetes.core.k8s_info:
+        api_version: extensions.agents.x-k8s.io/v1beta1
+        kind: SandboxWarmPool
+        namespace: "{{ agent_sandbox_tdx_namespace }}"
+        name: "{{ agent_sandbox_tdx_warm_pool_name }}"
+      register: _tdx_pool
+      until: (_tdx_pool.resources[0].status.readyReplicas | default(0) | int) >= (agent_sandbox_tdx_warm_pool_size | int)
+      retries: 60
+      delay: 10
+      when: agent_sandbox_tdx_warm_pool_size | int > 0
+
+    - name: "agent_sandbox | TDX | Summary"
+      ansible.builtin.debug:
+        msg:
+          - "Template : {{ agent_sandbox_tdx_template_name }} in {{ agent_sandbox_tdx_namespace }} (runtimeClassName={{ _tdx_runtime_class }})"
+          - "WarmPool : {{ agent_sandbox_tdx_warm_pool_name }} (size={{ agent_sandbox_tdx_warm_pool_size }})"
+          - "Proxy    : {{ (_tdx_proxy_cidrs | join(', ')) or 'none' }}{{ ' (looked up, best effort: set agent_sandbox_tdx_proxy_cidrs)' if _tdx_proxy_auto | bool else '' }}"
+          - "Use      : client.create_sandbox(warmpool=\"{{ agent_sandbox_tdx_warm_pool_name }}\", namespace=\"{{ agent_sandbox_tdx_namespace }}\")"
+          - "Verify   : kubectl get sandbox,pod -n {{ agent_sandbox_tdx_namespace }} -l sandbox=tdx"

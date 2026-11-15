@@ -87,6 +87,192 @@
     - (_val_kata_rc.resources | default([]) | map(attribute='metadata.name')
        | select('in', [kata_fc_runtime_class, kata_qemu_runtime_class]) | list | length) > 0
 
+# TDX sandboxes exist only when the confidential-runtime contract does (install skips them otherwise)
+- name: "agent_sandbox | validate | TDX sandboxes"
+  when: confidential_containers_enabled | default(false) | bool
+  block:
+    - name: "agent_sandbox | validate | Get the confidential-runtime contract"
+      kubernetes.core.k8s_info:
+        kind: ConfigMap
+        namespace: kube-system
+        name: "{{ agent_sandbox_tdx_contract_configmap }}"
+      register: _val_tdx_contract
+
+    - name: "agent_sandbox | validate | Check the TDX namespace, template and warm-pool pods"
+      when: _val_tdx_contract.resources | length > 0
+      vars:
+        _c: "{{ _val_tdx_contract.resources[0].data }}"
+        _label_key: "{{ _c.namespaceLabel.split('=', 1) | first }}"
+      block:
+        - name: "agent_sandbox | validate | Get TDX namespace"
+          kubernetes.core.k8s_info:
+            kind: Namespace
+            name: "{{ agent_sandbox_tdx_namespace }}"
+          register: _val_tdx_ns
+
+        - name: "agent_sandbox | validate | Get TDX SandboxTemplate"
+          kubernetes.core.k8s_info:
+            api_version: extensions.agents.x-k8s.io/v1beta1
+            kind: SandboxTemplate
+            namespace: "{{ agent_sandbox_tdx_namespace }}"
+            name: "{{ agent_sandbox_tdx_template_name }}"
+          register: _val_tdx_template
+
+        # A reinstalled contract with changed settings has a new initdata: the template must follow
+        - name: "agent_sandbox | validate | Assert the TDX namespace is opted in and the template matches the contract"
+          vars:
+            _tpl: "{{ (_val_tdx_template.resources | first | default({})).spec.podTemplate | default({}) }}"
+          ansible.builtin.assert:
+            that:
+              - _val_tdx_ns.resources | length == 1
+              - (_val_tdx_ns.resources[0].metadata.labels | default({}))[_label_key] | default('') == 'true'
+              - _val_tdx_template.resources | length == 1
+              - _tpl.spec.runtimeClassName | default('') == _c.runtimeClass
+              - (_tpl.metadata.annotations | default({}))['io.katacontainers.config.hypervisor.cc_init_data'] | default('') == _c.initdata
+              # the digest in the pod spec is what makes the warm pool replace idle sandboxes
+              - ((_tpl.spec.containers | default([]) | first | default({})).env | default([])
+                 | selectattr('name', 'eq', 'CONFIDENTIAL_INITDATA_DIGEST') | map(attribute='value') | first
+                 | default('')) == _c.initdataDigest
+            fail_msg: >-
+              The TDX sandbox namespace/template doesn't match the confidential-runtime contract
+              (missing, not labelled {{ _c.namespaceLabel }}, or a stale runtime/initdata after the
+              contract changed). Re-run: es_auto_installer.sh install agent_sandbox
+            success_msg: "TDX template {{ agent_sandbox_tdx_template_name }} matches the contract ({{ _c.runtimeClass }}, {{ _c.initdataDigest }})"
+
+        - name: "agent_sandbox | validate | Get TDX sandbox pods"
+          kubernetes.core.k8s_info:
+            kind: Pod
+            namespace: "{{ agent_sandbox_tdx_namespace }}"
+            label_selectors: ["sandbox=tdx"]
+          register: _val_tdx_pods
+
+        - name: "agent_sandbox | validate | Assert TDX sandbox pods run on the confidential runtime"
+          ansible.builtin.assert:
+            that: >-
+              _val_tdx_pods.resources | rejectattr('spec.runtimeClassName', 'defined') | list | length == 0 and
+              _val_tdx_pods.resources | selectattr('spec.runtimeClassName', 'defined')
+              | rejectattr('spec.runtimeClassName', 'eq', _c.runtimeClass) | list | length == 0
+            fail_msg: "A pod in {{ agent_sandbox_tdx_namespace }} is not on {{ _c.runtimeClass }}"
+            success_msg: "{{ _val_tdx_pods.resources | length }} TDX sandbox pod(s) on {{ _c.runtimeClass }}"
+
+        # After a contract change the warm pool replaces idle sandboxes; claimed ones keep
+        # the contract they started with until they end
+        - name: "agent_sandbox | validate | Warn about TDX sandbox pods with an earlier contract's initdata"
+          vars:
+            _stale: >-
+              {%- for p in _val_tdx_pods.resources
+                  if (p.metadata.annotations | default({}))['io.katacontainers.config.hypervisor.cc_init_data'] | default('')
+                     != _c.initdata -%}
+              {{ p.metadata.name }}{{ ', ' if not loop.last else '' }}
+              {%- endfor -%}
+          ansible.builtin.debug:
+            msg: >-
+              WARNING: TDX sandbox pod(s) {{ _stale }} run with the initdata of an earlier
+              confidential-runtime contract. Idle warm-pool sandboxes are replaced on their own within
+              a minute; claimed ones keep it until they end (delete the SandboxClaim to end one now).
+          when: (_stale or '') | length > 0
+
+        # The sandbox rules for every pod in the namespace (router-only ingress), also
+        # for pods without the template label that the controller's copy selects
+        - name: "agent_sandbox | validate | Get the TDX sandbox NetworkPolicy"
+          kubernetes.core.k8s_info:
+            api_version: networking.k8s.io/v1
+            kind: NetworkPolicy
+            namespace: "{{ agent_sandbox_tdx_namespace }}"
+            name: tdx-sandbox-network
+          register: _val_tdx_netpol
+
+        - name: "agent_sandbox | validate | Read the TDX sandbox NetworkPolicy"
+          ansible.builtin.set_fact:
+            _val_tdx_np: "{{ (_val_tdx_netpol.resources | first | default({})).spec | default({}) }}"
+
+        - name: "agent_sandbox | validate | Assert the TDX sandbox NetworkPolicy covers every pod in the namespace"
+          ansible.builtin.assert:
+            that:
+              - _val_tdx_netpol.resources | length == 1
+              - "_val_tdx_np.podSelector | default(none) == {}"
+              - "'Ingress' in (_val_tdx_np.policyTypes | default([]))"
+              - "'Egress' in (_val_tdx_np.policyTypes | default([]))"
+            fail_msg: >-
+              NetworkPolicy tdx-sandbox-network is missing or doesn't cover every pod in
+              {{ agent_sandbox_tdx_namespace }} (podSelector {}, Ingress and Egress): sandboxes would accept
+              traffic from any pod. Re-run: es_auto_installer.sh install agent_sandbox
+            success_msg: "NetworkPolicy tdx-sandbox-network covers every pod in {{ agent_sandbox_tdx_namespace }}"
+
+        # A TD attests to the KBS over the pod network: an in-cluster KBS must be allowed
+        - name: "agent_sandbox | validate | Assert the TDX sandboxes may reach the in-cluster KBS"
+          vars:
+            _host: "{{ (_c.kbsAddress | default('', true) | urlsplit('hostname')) if _c.kbsAddress | default('', true) else '' }}"
+            _kbs_ns: "{{ _host.split('.')[1] if (_host | default('', true)) is search('^[^.]+\\.[^.]+\\.svc(\\.|$)') else '' }}"
+            _allowed_ns: >-
+              {{ _val_tdx_np.egress | default([]) | selectattr('to', 'defined') | map(attribute='to') | flatten
+                 | selectattr('namespaceSelector', 'defined') | map(attribute='namespaceSelector')
+                 | map(attribute='matchLabels', default={}) | map('dict2items') | flatten
+                 | selectattr('key', 'eq', 'kubernetes.io/metadata.name') | map(attribute='value') | list }}
+          ansible.builtin.assert:
+            that: _kbs_ns in _allowed_ns
+            fail_msg: >-
+              The contract's KBS {{ _c.kbsAddress }} is in namespace {{ _kbs_ns }}, but tdx-sandbox-network doesn't
+              allow egress there: TDX sandboxes can't attest, so (with the contract's attestation at start) they can't
+              start. Re-run: es_auto_installer.sh install agent_sandbox
+            success_msg: "TDX sandboxes may reach the KBS in namespace {{ _kbs_ns }}"
+          when: _kbs_ns | length > 0
+
+        # A load-balanced proxy name can move to an address the egress rule doesn't allow.
+        # Best effort: 10 lookups can miss an address the name returns only rarely.
+        - name: "agent_sandbox | validate | Look up the proxy again"
+          vars:
+            _port: "{{ ((https_proxy | urlsplit('port')) or 3128) | int }}"
+            _allowed: >-
+              {{ _val_tdx_np.egress | default([]) | selectattr('ports', 'defined')
+                 | selectattr('ports', 'contains', {'protocol': 'TCP', 'port': _port | int})
+                 | map(attribute='to') | flatten | map(attribute='ipBlock.cidr') | list }}
+          ansible.builtin.command:
+            argv: >-
+              {{ [ansible_playbook_python, role_path ~ '/files/tdx_resolve_proxy.py',
+                  https_proxy | urlsplit('hostname'), '10'] + _allowed }}
+          register: _val_tdx_proxy
+          changed_when: false
+          failed_when: false
+          when: https_proxy | default('') | length > 0
+
+        - name: "agent_sandbox | validate | Warn when the proxy resolves outside the sandbox egress rule"
+          ansible.builtin.debug:
+            msg: >-
+              {% if _val_tdx_proxy.rc == 2 %}WARNING: tdx-sandbox-network holds an invalid proxy CIDR
+              ({{ _val_tdx_proxy.stderr }}). Re-run install agent_sandbox.{% else %}WARNING:
+              {{ https_proxy | urlsplit('hostname') }}
+              {{ ('now resolves to ' ~ (_val_tdx_proxy.stdout_lines | join(', ')))
+                 if _val_tdx_proxy.rc == 0 else 'did not resolve' }},
+              outside what tdx-sandbox-network allows: new TDX sandboxes using that address can't pull
+              their images. Set agent_sandbox_tdx_proxy_cidrs to the proxy's address range and re-run
+              install agent_sandbox.{% endif %}
+          when:
+            - https_proxy | default('') | length > 0
+            - _val_tdx_proxy.rc != 0 or _val_tdx_proxy.stdout_lines | length > 0
+
+        - name: "agent_sandbox | validate | Warn that the proxy rule comes from lookups (best effort)"
+          ansible.builtin.debug:
+            msg: >-
+              WARNING: agent_sandbox_tdx_proxy_cidrs is not set, so the proxy addresses in
+              tdx-sandbox-network come from DNS lookups (best effort){{ (': ' ~ https_proxy | urlsplit('hostname')
+              ~ ' is an alias of ' ~ (_val_tdx_proxy.stderr | split('alias-of ') | last | split | first)
+              ~ ', usually a load balancer') if 'alias-of ' in (_val_tdx_proxy.stderr | default('')) else '' }}.
+              An address the name returns rarely can be missing, and this check can miss it too.
+              Set agent_sandbox_tdx_proxy_cidrs to the proxy's address range.
+          when:
+            - https_proxy | default('') | length > 0
+            - agent_sandbox_tdx_proxy_cidrs | length == 0
+
+        - name: "agent_sandbox | validate | Warn when the TDX warm pool has no ready sandbox"
+          ansible.builtin.debug:
+            msg: >-
+              PENDING: no TDX sandbox pod is Running yet in {{ agent_sandbox_tdx_namespace }}:
+              kubectl describe pod -n {{ agent_sandbox_tdx_namespace }} -l sandbox=tdx
+          when:
+            - agent_sandbox_tdx_warm_pool_size | int > 0
+            - _val_tdx_pods.resources | selectattr('status.phase', 'eq', 'Running') | list | length == 0
+
 - name: "agent_sandbox | validate | Summary"
   ansible.builtin.debug:
     msg:

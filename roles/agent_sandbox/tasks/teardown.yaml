@@ -8,6 +8,18 @@
 # upstream release manifest), and the namespace.
 # =============================================================================
 
+# Deleting the namespace removes the TDX warm pool, template and their TD pods. Wait for it:
+# kata_containers' teardown refuses while pods still run in Kata VMs.
+- name: "agent_sandbox | teardown | Remove TDX sandbox namespace"
+  kubernetes.core.k8s:
+    state: absent
+    api_version: v1
+    kind: Namespace
+    name: "{{ agent_sandbox_tdx_namespace }}"
+    wait: true
+    wait_timeout: 300
+  failed_when: false
+
 - name: "agent_sandbox | teardown | Remove sandbox-router deployment"
   kubernetes.core.k8s:
     state: absent

@@ -1,0 +1,93 @@
+# ---------------------------------------------------------------------------
+# Intel® TDX SandboxTemplate: each sandbox runs in its own confidential VM
+# (an Intel TDX Trust Domain, or kata-qemu-coco-dev for testing without TDX).
+#
+#   client.create_sandbox(warmpool="tdx-pool", namespace="agent-sandbox-tdx")
+#
+# Applied by roles/agent_sandbox (tasks/tdx.yaml) only when the
+# confidential-runtime contract of enterprise-ai-solutions exists (ConfigMap
+# kube-system/confidential-runtime). Placeholders filled at deploy time:
+#   TDX_NAMESPACE, TDX_TEMPLATE_NAME          names (agent_sandbox_tdx_*)
+#   TDX_RUNTIME_CLASS, TDX_INITDATA,          from the contract ConfigMap
+#   TDX_CREATE_TIMEOUT, TDX_CONTRACT_DIGEST
+#   TDX_IMAGE                                 agent_sandbox_python_runtime_image
+#   TDX_CPU_LIMIT, TDX_MEMORY_LIMIT           agent_sandbox_tdx_*
+#
+# The contract's admission policies decide what may run in TDX_NAMESPACE:
+# approved runtime + initdata, no other Kata annotations, emptyDir-type
+# volumes only, imagePullPolicy Always. The TD pulls the image itself and keeps
+# it unpacked in its own RAM, so the memory limit has to cover it.
+#
+# spec.networkPolicy is added at deploy time (router in; public addresses,
+# DNS and the https_proxy host out): the TD needs DNS and the proxy for its
+# own image pull.
+# ---------------------------------------------------------------------------
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: TDX_TEMPLATE_NAME
+  namespace: TDX_NAMESPACE
+  labels:
+    app.kubernetes.io/managed-by: agentic-ai-stack
+spec:
+  # Headless Service per Sandbox pod: in-cluster DNS routing and SDK tunnel mode
+  service: true
+  podTemplate:
+    metadata:
+      labels:
+        sandbox: tdx
+      annotations:
+        io.katacontainers.config.hypervisor.cc_init_data: "TDX_INITDATA"
+        io.katacontainers.config.runtime.create_container_timeout: "TDX_CREATE_TIMEOUT"
+    spec:
+      runtimeClassName: TDX_RUNTIME_CLASS
+      # Cluster DNS: the TD has to resolve the proxy (and registry) names for its
+      # image pull. Private addresses stay blocked by the network policy.
+      dnsPolicy: ClusterFirst
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        # Kata applies fsGroup inside the TD: /scratch belongs to the sandbox user's group
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: runtime
+          image: TDX_IMAGE
+          # The TD pulls the image itself; a cached host copy is never used
+          imagePullPolicy: Always
+          env:
+            # The contract's initdata digest. The warm pool compares pod specs, not
+            # annotations: with it, a changed contract makes idle sandboxes stale
+            - name: CONFIDENTIAL_INITDATA_DIGEST
+              value: "TDX_CONTRACT_DIGEST"
+          ports:
+            - name: api
+              containerPort: 8888
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "TDX_CPU_LIMIT"
+              memory: "TDX_MEMORY_LIMIT"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: scratch
+              mountPath: /scratch
+      volumes:
+        # A RAM disk inside the TD (encrypted TD memory, never on the host's disk), lost
+        # when the sandbox ends. Its files are memory: past the memory limit the TD's
+        # kernel stops the largest process and the sandbox restarts (files kept).
+        # Not a disk-backed emptyDir: Kata formats one as large as the host filesystem,
+        # and its metadata (~800 MiB on a 900 GB disk) counts against sizeLimit, so the
+        # pod is evicted early.
+        - name: scratch
+          emptyDir:
+            medium: Memory

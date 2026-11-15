@@ -237,6 +237,11 @@
               - "WarmPool : {{ kata_warm_pool_name }} (size={{ kata_warm_pool_size }})"
               - "Verify   : kubectl get sandbox,pod -n {{ agent_sandbox_namespace }} -l sandbox=kata"
 
+# ── Intel TDX SandboxTemplate + warm pool (confidential_containers contract) ──
+- name: "agent_sandbox | TDX sandboxes"
+  ansible.builtin.include_tasks: tdx.yaml
+  when: confidential_containers_enabled | default(false) | bool
+
 - name: "agent_sandbox | Wait for Agent Sandbox pods to be ready"
   kubernetes.core.k8s_info:
     kind: Pod

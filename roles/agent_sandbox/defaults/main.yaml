@@ -53,3 +53,31 @@ kata_sandbox_template_name: "kata-sandbox-template"
 kata_warm_pool_name: "kata-pool"
 # microVMs cost more than plain pods — keep the default pool small
 kata_warm_pool_size: 1
+
+# --- Intel® TDX sandboxes ----------------------------------------------------
+# Applied when confidential_containers_enabled is true and the confidential-runtime
+# contract (enterprise-ai-solutions: ConfigMap kube-system/confidential-runtime) exists.
+# client.create_sandbox(warmpool="tdx-pool", namespace="agent-sandbox-tdx")
+agent_sandbox_tdx_namespace: "agent-sandbox-tdx"
+agent_sandbox_tdx_template_name: "tdx-sandbox-template"
+agent_sandbox_tdx_warm_pool_name: "tdx-pool"
+# Each TD reserves 2 GiB + 1 CPU on top of its requests; TDs per node are capped by TDX key slots
+agent_sandbox_tdx_warm_pool_size: 1
+agent_sandbox_tdx_cpu_limit: "1"
+# TD memory = 2 GiB + this limit. The TD keeps the unpacked image in its own RAM (the python
+# runtime image takes ~530 MiB), and /scratch is a RAM disk in the TD that counts against
+# this limit: size it for the image, the workload and its files.
+agent_sandbox_tdx_memory_limit: "1Gi"
+agent_sandbox_tdx_contract_configmap: "confidential-runtime"
+# The TD pulls its image over the pod network: egress to DNS (kube-dns + these resolver
+# CIDRs) and to the https_proxy host is allowed besides public addresses
+agent_sandbox_tdx_dns_cidrs: ["169.254.25.10/32"]   # NodeLocal DNSCache (Kubespray default)
+# The https_proxy's address range(s), e.g. ["10.1.192.0/24"]: set it (ask the network team).
+# Empty = best effort: the install looks the name up agent_sandbox_tdx_proxy_lookups times
+# (1 s apart) and allows every address it saw plus those the existing rule already allows
+# (never shrinks). A load-balanced name can return an address only rarely, so lookups can
+# miss it; install and validate print a WARNING in this mode.
+agent_sandbox_tdx_proxy_cidrs: []
+agent_sandbox_tdx_proxy_lookups: 30
+# Private addresses the TDs must reach (e.g. an in-cluster registry, later the KBS)
+agent_sandbox_tdx_extra_egress_cidrs: []
