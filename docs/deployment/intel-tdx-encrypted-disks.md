@@ -71,8 +71,9 @@ The platform's evaluation Trustee isn't made HTTPS: its attestation pod can't ta
   - the disk key is made here. FDE takes the key on its command line, which every local user can read in `/proc`. So use a host with no other users, or hide other users' processes (`sudo mount -o remount,hidepid=invisible /proc`)
 - **A Trustee host for the disk keys:**
   - Podman with its `netavark` network backend (tested), or Docker. The three containers find each other by name, which Podman's older CNI backend doesn't provide: the script checks `podman info --format '{{.Host.NetworkBackend}}'` and stops otherwise
-  - reachable from the TD's network at every boot, on the KBS port (8443 by default)
+  - reachable from the TD's network at every boot, on the KBS port (8443 by default). Allow that port only from the TDX host's address (the TD's traffic leaves through it) and your admin host. Ports that Podman or Docker publish can bypass `ufw` and similar host firewalls: check the effective rules, or filter in the network in front of the host
   - able to reach Intel's PCS (or your PCCS) for the quote collateral
+  - `python3`, to read the TD's values in step 6
   - it can be the host of the platform's Trustee
 - **Your SSH key pair.** The private key stays on your workstation, never on the TDX host.
 - **On the TDX host:**
@@ -134,7 +135,7 @@ Copy `keys/kbs-ca.crt` and `keys/admin-token` to the preparation host (for examp
 export KBS_URL=https://<trustee-host-or-ip>:8443
 export KBS_CERT=~/disk-trustee/kbs-ca.crt
 export KBS_ADMIN_TOKEN=~/disk-trustee/admin-token
-export KBS_CLIENT=/path/to/kbs-client       # from "Get kbs-client" above
+: "${KBS_CLIENT:?build kbs-client first}"   # set in "Get kbs-client" above
 kbs() { "$KBS_CLIENT" --url "$KBS_URL" --cert-file "$KBS_CERT" config --admin-token-file "$KBS_ADMIN_TOKEN" "$@"; }
 ```
 
@@ -181,9 +182,10 @@ export FDE_DIR=$PWD
 
 The base image is `canonical-tdx/guest-tools/image/tdx-guest-ubuntu-24.04-generic.qcow2`. It takes about 10 minutes.
 
-Copy the firmware from the TDX host to the preparation host: `/usr/share/ovmf/OVMF.tdx.fd`. Use `OVMF.tdx.fd`, not `OVMF.fd`: only `OVMF.tdx.fd` lets the FDE agent read the enrolled KBS URL inside the TD.
+Copy the firmware from the TDX host to the preparation host. Use `OVMF.tdx.fd`, not `OVMF.fd`: only `OVMF.tdx.fd` lets the FDE agent read the enrolled KBS URL inside the TD.
 
 ```bash
+scp <admin>@<tdx-host>:/usr/share/ovmf/OVMF.tdx.fd ~/td-build/
 export OVMF=~/td-build/OVMF.tdx.fd
 ```
 
@@ -263,7 +265,7 @@ The boot is FDE's `boot_td.sh` with these changes:
 | libvirt's `virbr0` network instead of QEMU user networking | The TD gets an address that you reach with `ssh -J` through the host. Nothing else forwards to it. |
 | Sizes, process name, serial console to a log file, runs in the background | Operations |
 
-Save this as `boot-td.sh` in `td-encrypted/` and run `sudo ./boot-td.sh`. It boots the files of its own folder, `OVMF_FDE.fd` included:
+Save this as `boot-td.sh` in `td-encrypted/`, make it executable (`chmod +x boot-td.sh`) and run `sudo ./boot-td.sh`. It boots the files of its own folder, `OVMF_FDE.fd` included:
 
 ```bash
 #!/bin/bash
@@ -313,6 +315,8 @@ The first boot is refused: Trustee doesn't know the image yet. The serial log `t
    ```
 
    With Docker, use `sudo docker logs`. Check the boot time against the log line's timestamp, so that you approve your TD and not another one.
+
+   Copy the printed lines to the preparation host: the next steps edit your policy file and `refvals.json` there, in `~/td-build`, and upload them with `kbs`. Keep `rtmr_1` and `rtmr_2` for the platform's Trustee too ([step 8](#8-install-the-agent-toolkit)). They are measurements, not secrets.
 2. **Check `rtmr_2` against the build.** It must equal the value that `make-encrypted-image.sh` printed, also kept in `td-encrypted.secret/rtmr_2.expected` on the preparation host. If it differs, the host didn't boot your initrd: don't approve. The other values are taken as the host presented them ([What you trust](#what-you-trust)).
 3. **Bind the key** in your copy of `fde-resource-policy.rego`:
    - in `fde_bindings`, replace `root-0123456789abcdef` with your key id's last part (the script printed it)
@@ -365,11 +369,18 @@ ssh -J <admin>@<tdx-host> -o HostKeyAlias=agtlk-td -o UserKnownHostsFile=~/.ssh/
 
 `ssh -J` connects to the TD through the host: the session is end-to-end encrypted between your workstation and the TD, and your key never touches the host. Pinning the host key means a host that answers in the TD's place is refused.
 
-Inside the TD, before you install Kubernetes, copy [`encrypt-data-disk.sh`](intel-tdx/encrypt-data-disk.sh) in (for example with `scp -J`) and run it:
+Before you install Kubernetes, copy [`encrypt-data-disk.sh`](intel-tdx/encrypt-data-disk.sh) into the TD. Get it from this repository on your workstation, and copy it the same way you log in:
 
 ```bash
-./encrypt-data-disk.sh          # checks, and shows what it would do; writes nothing
-./encrypt-data-disk.sh --yes    # about 18 minutes for 400 GB
+scp -J <admin>@<tdx-host> -o HostKeyAlias=agtlk-td -o UserKnownHostsFile=~/.ssh/known_hosts_agtlk_td \
+  agent-toolkit/docs/deployment/intel-tdx/encrypt-data-disk.sh root@<td-address>:
+```
+
+Then run it inside the TD:
+
+```bash
+bash encrypt-data-disk.sh          # checks, and shows what it would do; writes nothing
+bash encrypt-data-disk.sh --yes    # about 18 minutes for 400 GB
 ```
 
 It formats the data disk as LUKS2 with integrity (`aes-xts-plain64` + `hmac-sha256`, 4096-byte sectors). The key is 64 random bytes in `/etc/luks/stackdata.key`, on the encrypted root disk. The script mounts the disk on `/data` and bind-mounts the folders of containerd, the kubelet, etcd and the local-path volumes onto it. It moves no data: it stops if one of these folders already holds data, or if containerd, the kubelet or etcd runs. Running it again with `--yes` only opens and mounts the disk. If the format was interrupted, the disk is LUKS but unusable, and the script stops: run `wipefs -a /dev/disk/by-id/virtio-stackdata` (it erases the disk), then run the script again.
@@ -397,11 +408,13 @@ Repeat this for every new image.
 - **Log in:** only with your key, through the host (`ssh -J`, step 7). There is no console login and no password: if SSH breaks inside the TD, the way back is a new image.
 - **Users** sign in to the Agent Toolkit as usual (Keycloak). The TD is on the host's private `virbr0` network: reach its gateway through the host, for example with an SSH tunnel or a host port forward to the TD's port 443. TLS ends inside the TD.
 - **Restart** (also after a host reboot): run `boot-td.sh` again. The TD attests again and opens both disks without any input. The disk-key Trustee must be reachable at every boot.
-- **Trustee's certificates:**
+- **Expiries.** Put these dates in a calendar: when one passes, the TD no longer boots.
+  - **the approved values:** RVPS keeps values uploaded with `--type sample` for 12 months, then drops them, and every boot is refused (`PolicyDeny`). Upload `refvals.json` again before then (step 6, `kbs set-reference-value`)
+  - **the KBS certificate** and **the AS signing certificate** are valid for 1 year. With an expired KBS certificate, the FDE agent refuses the TLS connection; with an expired AS certificate, the KBS refuses the attestation result. Either way the TD gets no key, and the boot stops. Renew them before then: delete `keys/kbs.crt` and `keys/kbs.key`, or `keys/token.key`, and run `setup-disk-trustee.sh` again
+  - the images pin the CA, valid for 10 years, so they keep working with a renewed KBS certificate
+- **Trustee's admin token:**
   - the admin token is valid for 1 year; to renew it, delete `keys/admin-token` and run `setup-disk-trustee.sh` again
   - to revoke the admin token (for example if a copy leaked), delete `keys/admin.key` and `keys/admin.pub` too, then run the script again: it makes a new admin key and token, and the KBS refuses tokens signed with the old key. Deleting only the token file revokes nothing: the old token stays valid until it expires
-  - the KBS certificate and the AS signing certificate are also valid for 1 year; renew them the same way (delete `keys/kbs.crt` and `keys/kbs.key`, or `keys/token.key`)
-  - the images pin the CA, valid for 10 years, so they keep working with a renewed KBS certificate
 - **Updates:** packages inside the TD update as usual. The kernel and initrd don't: the TD always boots the `vmlinuz` and `initrd.img` from the build. For a new kernel, build, approve and move to a new image.
 - **Losing the root disk loses the data disk:** its key lives on the root disk. Back up the data you need from inside the TD.
 - **Undo the network rule** (inside the TD) if you need other ports from the host network: `systemctl disable --now agtlk-td-input.service`.
