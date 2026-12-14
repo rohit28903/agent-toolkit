@@ -11,7 +11,8 @@
 #   3. a CA (keys/kbs-ca.crt) and the KBS's HTTPS certificate for <kbs-host>, signed by that CA
 #   4. the configuration of the three services, then the three containers on their own network
 # Keys and certificates are made once and kept; the containers are recreated on every run. Policies, reference
-# values and resources are kept in <dir>/data across runs.
+# values and resources are kept in <dir>/data across runs. keys/ itself isn't mounted: each container gets only
+# the key files it needs, so the admin key and the two CA keys stay outside the containers.
 set -euo pipefail
 
 usage() {
@@ -39,6 +40,15 @@ case $AS_LOG in info|debug) ;; *) echo "AS_LOG must be info or debug" >&2; exit 
 case $CTR in podman|docker) ;; *) echo "CTR must be podman or docker" >&2; exit 2;; esac
 [[ $PORT =~ ^[0-9]+$ ]] || { echo "KBS_PORT must be a number" >&2; exit 2; }
 for t in "$CTR" openssl curl; do command -v "$t" >/dev/null || { echo "missing: $t" >&2; exit 1; }; done
+# the containers find each other by name: podman needs the netavark backend (its DNS, aardvark-dns), not CNI
+if [ "$CTR" = podman ]; then
+  NB=$(podman info --format '{{.Host.NetworkBackend}}' 2>/dev/null || true)
+  [ "$NB" = netavark ] || {
+    echo "podman's network backend is '${NB:-unknown}', not netavark: the containers can't find each other by name." >&2
+    echo "Set it in /etc/containers/containers.conf.d/ ([network] network_backend = \"netavark\", see containers.conf(5);" >&2
+    echo "existing containers and networks must be made again), then run this again." >&2
+    exit 1; }
+fi
 
 # Trustee v0.23.0 release images
 IMG_KBS=ghcr.io/confidential-containers/key-broker-service@sha256:54d1f564452c57e22f3cb3325931601ac8fc8b55d54b671263d0ba1fb0a3b3cd
@@ -55,9 +65,10 @@ chmod 700 "$DIR" "$DIR/keys" "$DIR/data"
 cd "$DIR/keys"
 
 # 1. admin key + admin token (JWT, EdDSA; the KBS checks issuer, audience and the key)
-if [ ! -s admin.key ]; then
+if [ ! -s admin.key ] || [ ! -s admin.pub ]; then
   openssl genpkey -algorithm ed25519 -out admin.key
   openssl pkey -in admin.key -pubout -out admin.pub
+  rm -f admin-token   # a token signed with an old key: make a new one (the old one is refused from now on)
 fi
 if [ ! -s admin-token ]; then
   b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
@@ -162,6 +173,11 @@ P=${https_proxy:-${HTTPS_PROXY:-}}
 [ -z "$P" ] || PROXY=(-e "https_proxy=$P" -e "HTTPS_PROXY=$P")
 "$CTR" network inspect "$N-net" >/dev/null 2>&1 || "$CTR" network create "$N-net" >/dev/null
 for c in kbs as rvps; do "$CTR" rm -f "$N-$c" >/dev/null 2>&1 || true; done
+# only the files each container's configuration names (as-config.json, kbs-config.toml), read-only
+K=$DIR/keys
+AS_KEYS=(-v "$K/token.key:$U/token.key:ro,z" -v "$K/token-cert-chain.pem:$U/token-cert-chain.pem:ro,z")
+KBS_KEYS=(-v "$K/kbs.key:$U/kbs.key:ro,z" -v "$K/kbs.crt:$U/kbs.crt:ro,z"
+  -v "$K/token-cert-chain.pem:$U/token-cert-chain.pem:ro,z" -v "$K/admin.pub:$U/admin.pub:ro,z")
 "$CTR" run -d --name "$N-rvps" --network "$N-net" --restart unless-stopped -e RUST_LOG=info \
   -v "$DIR/config/rvps.json:/etc/rvps.json:ro,Z" \
   -v "$DIR/data/rvps:/opt/confidential-containers/attestation-service/reference_values:Z" \
@@ -169,13 +185,13 @@ for c in kbs as rvps; do "$CTR" rm -f "$N-$c" >/dev/null 2>&1 || true; done
 "$CTR" run -d --name "$N-as" --network "$N-net" --restart unless-stopped -e "RUST_LOG=$AS_LOG" \
   "${PROXY[@]}" -e "no_proxy=$NP" -e "NO_PROXY=$NP" \
   -v "$DIR/config/as-config.json:/etc/attestation-service/config.json:ro,Z" \
-  -v "$DIR/keys:$U:ro,z" \
+  "${AS_KEYS[@]}" \
   -v "$DIR/data/as:/opt/confidential-containers/attestation-service:Z" \
   "$IMG_AS" grpc-as --socket 0.0.0.0:50004 --config-file /etc/attestation-service/config.json >/dev/null
 "$CTR" run -d --name "$N-kbs" --network "$N-net" --restart unless-stopped -e RUST_LOG=info \
   -p "$PORT:8080" \
   -v "$DIR/config/kbs-config.toml:/etc/kbs/kbs-config.toml:ro,Z" \
-  -v "$DIR/keys:$U:ro,z" \
+  "${KBS_KEYS[@]}" \
   -v "$DIR/data/kbs:/opt/confidential-containers/kbs/repository:Z" \
   "$IMG_KBS" /usr/local/bin/kbs --config-file /etc/kbs/kbs-config.toml >/dev/null
 # podman starts --restart containers after a reboot only with this unit
@@ -185,12 +201,13 @@ echo "== waiting for the KBS"
 code=000
 for _ in $(seq 30); do
   code=$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' --cacert "$DIR/keys/kbs-ca.crt" \
-    -H 'Content-Type: application/json' -d '{}' "https://$HOST:$PORT/kbs/v0/auth" || true)
+    --resolve "$HOST:$PORT:127.0.0.1" -H 'Content-Type: application/json' -d '{}' \
+    "https://$HOST:$PORT/kbs/v0/auth" || true)
   [ "$code" = 000 ] || break
   sleep 1
 done
 "$CTR" ps --filter "name=$N-" --format '{{.Names}} {{.Status}}'
-[ "$code" != 000 ] || { echo "the KBS doesn't answer on https://$HOST:$PORT; logs: $CTR logs $N-kbs" >&2; exit 1; }
+[ "$code" != 000 ] || { echo "the KBS doesn't answer on https://$HOST:$PORT (tried on 127.0.0.1); logs: $CTR logs $N-kbs" >&2; exit 1; }
 echo "KBS answers over HTTPS with the pinned CA (POST /kbs/v0/auth: $code)"
 echo "AS log level: $AS_LOG (read the log with: $CTR logs $N-as)"
 echo

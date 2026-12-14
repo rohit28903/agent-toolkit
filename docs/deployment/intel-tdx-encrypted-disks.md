@@ -70,7 +70,7 @@ The platform's evaluation Trustee isn't made HTTPS: its attestation pod can't ta
   - `libguestfs-tools`, `qemu-utils`, `openssl` and `git`
   - the disk key is made here. FDE takes the key on its command line, which every local user can read in `/proc`. So use a host with no other users, or hide other users' processes (`sudo mount -o remount,hidepid=invisible /proc`)
 - **A Trustee host for the disk keys:**
-  - Podman (tested) or Docker
+  - Podman with its `netavark` network backend (tested), or Docker. The three containers find each other by name, which Podman's older CNI backend doesn't provide: the script checks `podman info --format '{{.Host.NetworkBackend}}'` and stops otherwise
   - reachable from the TD's network at every boot, on the KBS port (8443 by default)
   - able to reach Intel's PCS (or your PCCS) for the quote collateral
   - it can be the host of the platform's Trustee
@@ -123,6 +123,8 @@ The script starts Trustee v0.23.0 (the release images of the KBS, the attestatio
 - **a CA and the KBS's HTTPS certificate** for the name you gave: `keys/kbs-ca.crt` is the CA. The FDE agent pins it in each image, and `kbs-client` uses it.
 - **an admin key and the admin token**, `keys/admin-token`. The token is a JWT signed with that key, valid for 1 year. Whoever has it can read and change everything in this Trustee: protect it like the disk keys.
 - **the key that the AS signs its attestation results with**, trusted by the KBS.
+
+The private keys stay in `keys/` on the host. Each container gets only the files it needs: the AS its signing key and certificate chain, the KBS its HTTPS key and certificate, that chain and the admin public key. The admin key and the two CA keys are in no container.
 
 The script leaves the platform's Trustee alone. Run it again with the same name at any time: it keeps the keys, policies, reference values and resources, and recreates the containers.
 
@@ -397,6 +399,7 @@ Repeat this for every new image.
 - **Restart** (also after a host reboot): run `boot-td.sh` again. The TD attests again and opens both disks without any input. The disk-key Trustee must be reachable at every boot.
 - **Trustee's certificates:**
   - the admin token is valid for 1 year; to renew it, delete `keys/admin-token` and run `setup-disk-trustee.sh` again
+  - to revoke the admin token (for example if a copy leaked), delete `keys/admin.key` and `keys/admin.pub` too, then run the script again: it makes a new admin key and token, and the KBS refuses tokens signed with the old key. Deleting only the token file revokes nothing: the old token stays valid until it expires
   - the KBS certificate and the AS signing certificate are also valid for 1 year; renew them the same way (delete `keys/kbs.crt` and `keys/kbs.key`, or `keys/token.key`)
   - the images pin the CA, valid for 10 years, so they keep working with a renewed KBS certificate
 - **Updates:** packages inside the TD update as usual. The kernel and initrd don't: the TD always boots the `vmlinuz` and `initrd.img` from the build. For a new kernel, build, approve and move to a new image.
