@@ -16,17 +16,19 @@
 #     data disk doesn't open, they don't start on empty folders of the root disk (etcd would start with an
 #     empty database). Bring the data disk back, then reboot or start the mounts and services
 # The integrity format writes every sector once: about 18 minutes for 400 GB.
-# Usage: encrypt-data-disk.sh [--yes]   (without --yes it only checks and prints what it would do)
+# Usage: encrypt-data-disk.sh [--yes]   (without --yes it only checks and prints what it would do: no writes)
 #   DEV=<device> overrides the data disk (default /dev/disk/by-id/virtio-stackdata)
-# Running it again only opens and mounts the disk.
+# Running it again with --yes only opens and mounts the disk. If an earlier luksFormat didn't finish (no
+# /etc/luks/stackdata.formatted), it stops: wipe the disk's header (wipefs -a <device>), then run it again.
 set -euo pipefail
 
 case "${1:-}" in
-  -h|--help) sed -n '5,21s/^# \{0,1\}//p' "$0"; exit 0;;
+  -h|--help) sed -n '5,22s/^# \{0,1\}//p' "$0"; exit 0;;
   ""|--yes) ;;
   *) echo "usage: $0 [--yes]" >&2; exit 2;;
 esac
 DEV=${DEV:-/dev/disk/by-id/virtio-stackdata}; NAME=stackdata; KEY=/etc/luks/stackdata.key
+DONE=/etc/luks/stackdata.formatted   # written only after luksFormat (with its integrity wipe) has finished
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
 
 echo "== TD check"
@@ -50,6 +52,11 @@ if [ -n "$pending" ]; then
 fi
 
 if cryptsetup isLuks "$DEV" 2>/dev/null; then
+  [ -s "$KEY" ] && [ -e "$DONE" ] || {
+    echo "$DEV is LUKS, but $KEY or $DONE is missing: an earlier luksFormat didn't finish, or the disk belongs" >&2
+    echo "to another root disk. Don't use it. To start over (erases the disk): wipefs -a $DEV, then run again" >&2
+    exit 1; }
+  [ "${1:-}" = "--yes" ] || { echo "already LUKS: would open and mount it; run with --yes"; exit 0; }
   echo "already LUKS: only opening + mounting"
 else
   if blkid "$DEV" >/dev/null 2>&1; then
@@ -61,6 +68,7 @@ else
   echo "== luksFormat (integrity: writes the whole disk) $(date -u +%T)"
   cryptsetup luksFormat -q --type luks2 --cipher aes-xts-plain64 --key-size 512 --integrity hmac-sha256 --sector-size 4096 \
      --pbkdf pbkdf2 --key-file "$KEY" --label stackdata-luks "$DEV"
+  date -u +%FT%TZ > "$DONE"
   echo "== done $(date -u +%T)"
 fi
 [ -e /dev/mapper/$NAME ] || cryptsetup open --key-file "$KEY" "$DEV" $NAME

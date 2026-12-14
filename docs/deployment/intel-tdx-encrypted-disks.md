@@ -368,11 +368,11 @@ ssh -J <admin>@<tdx-host> -o HostKeyAlias=agtlk-td -o UserKnownHostsFile=~/.ssh/
 Inside the TD, before you install Kubernetes, copy [`encrypt-data-disk.sh`](intel-tdx/encrypt-data-disk.sh) in (for example with `scp -J`) and run it:
 
 ```bash
-./encrypt-data-disk.sh          # checks, and shows what it would do
+./encrypt-data-disk.sh          # checks, and shows what it would do; writes nothing
 ./encrypt-data-disk.sh --yes    # about 18 minutes for 400 GB
 ```
 
-It formats the data disk as LUKS2 with integrity (`aes-xts-plain64` + `hmac-sha256`, 4096-byte sectors). The key is 64 random bytes in `/etc/luks/stackdata.key`, on the encrypted root disk. The script mounts the disk on `/data` and bind-mounts the folders of containerd, the kubelet, etcd and the local-path volumes onto it. It moves no data: it stops if one of these folders already holds data, or if containerd, the kubelet or etcd runs. Running it again only opens and mounts the disk.
+It formats the data disk as LUKS2 with integrity (`aes-xts-plain64` + `hmac-sha256`, 4096-byte sectors). The key is 64 random bytes in `/etc/luks/stackdata.key`, on the encrypted root disk. The script mounts the disk on `/data` and bind-mounts the folders of containerd, the kubelet, etcd and the local-path volumes onto it. It moves no data: it stops if one of these folders already holds data, or if containerd, the kubelet or etcd runs. Running it again with `--yes` only opens and mounts the disk. If the format was interrupted, the disk is LUKS but unusable, and the script stops: run `wipefs -a /dev/disk/by-id/virtio-stackdata` (it erases the disk), then run the script again.
 
 containerd, the kubelet and etcd start only when these folders are mounted. If the data disk doesn't open at a later boot, they don't start on empty folders of the root disk. The rest of the boot goes on, so SSH stays reachable; bring the data disk back, then reboot.
 
