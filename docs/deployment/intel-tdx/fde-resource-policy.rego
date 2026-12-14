@@ -5,8 +5,8 @@
 # Upload it with:
 #   kbs-client --url "$KBS_URL" --cert-file "$KBS_CERT" config --admin-token-file "$KBS_ADMIN_TOKEN" \
 #     set-resource-policy --policy-file fde-resource-policy.rego
-# It REPLACES the KBS's whole resource policy. Upload it before the first disk key is stored: Trustee's default
-# resource policy releases every resource to any TEE.
+# It REPLACES the KBS's whole resource policy. make-encrypted-image.sh uploads it (RESOURCE_POLICY) right before
+# it stores a disk key: Trustee's default resource policy releases every resource to any TEE.
 #
 #   agtlk/fde/<id>  -> only the TD bound to <id> in fde_bindings: its attestation result must be affirming
 #                      (fde-attestation-policy.rego), and its quote must show exactly the five bound measurements.

@@ -7,9 +7,9 @@
 #   1. a new root-disk key (512 bit, hex) and key id agtlk/fde/root-<16 hex digits>, kept in SECRET_DIR (0700)
 #   2. Intel FDE's fde-encrypt_image.sh: LUKS2 root disk, the FDE agent in the initramfs, the KBS URL and the
 #      key id enrolled into the firmware, the KBS certificate pinned in the image
-#   3. the key into Trustee with kbs-client (FDE's own fde-kbs-store-key speaks the admin API of Trustee v0.15).
-#      Upload the binding resource policy (fde-resource-policy.rego) to that Trustee first: its default policy
-#      releases every resource to any TEE
+#   3. the key into Trustee with kbs-client (FDE's own fde-kbs-store-key speaks the admin API of Trustee v0.15),
+#      right after uploading the binding resource policy RESOURCE_POLICY (your copy of fde-resource-policy.rego):
+#      Trustee's default resource policy releases every resource to any TEE, so the key is never stored without it
 #   4. the raw image converted to qcow2 (about ROOT_SIZE on disk: the integrity format writes every sector);
 #      td_boot_params.sh and SHA256SUMS written for the TDX host
 # The key is never printed or logged. FDE takes it only as a command-line argument, and /proc/<pid>/cmdline is
@@ -29,6 +29,8 @@ Usage: make-encrypted-image.sh <hardened.qcow2> <out-dir>
     KBS_URL          the Trustee KBS URL the TD reaches at boot, https://<host>:<port> (required)
     KBS_CERT         the CA certificate of that KBS's HTTPS endpoint, PEM (required)
     KBS_ADMIN_TOKEN  the Trustee admin token file (required)
+    RESOURCE_POLICY  your copy of fde-resource-policy.rego, with the rows of all your images (required): it is
+                     uploaded right before the key is stored, and it replaces the KBS's whole resource policy
     KBS_CLIENT       kbs-client binary of the same Trustee release (default: kbs-client in PATH)
     ROOT_SIZE        root partition size as FDE expects it, e.g. 30GB (not 30G) (default: 30GB)
     SECRET_DIR       where the key and key id are kept (default: <out-dir>.secret); never copy it to the TDX host
@@ -42,19 +44,21 @@ USAGE
 case "${1:-}" in -h|--help) usage; exit 0;; esac
 [ $# -eq 2 ] || { usage >&2; exit 2; }
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
-for v in FDE_DIR OVMF KBS_URL KBS_CERT KBS_ADMIN_TOKEN; do
+for v in FDE_DIR OVMF KBS_URL KBS_CERT KBS_ADMIN_TOKEN RESOURCE_POLICY; do
   [ -n "${!v:-}" ] || { echo "set $v (see --help)" >&2; exit 2; }
 done
 BASE=$(readlink -m "$1"); OUT=$(readlink -m "$2")
 # absolute paths: FDE runs in its own folder
 FDE_DIR=$(readlink -m "$FDE_DIR"); OVMF=$(readlink -m "$OVMF"); KBS_CERT=$(readlink -m "$KBS_CERT")
-KBS_ADMIN_TOKEN=$(readlink -m "$KBS_ADMIN_TOKEN")
+KBS_ADMIN_TOKEN=$(readlink -m "$KBS_ADMIN_TOKEN"); RESOURCE_POLICY=$(readlink -m "$RESOURCE_POLICY")
 KBS_CLIENT=${KBS_CLIENT:-kbs-client}; ROOT_SIZE=${ROOT_SIZE:-30GB}; SECRET_DIR=$(readlink -m "${SECRET_DIR:-$OUT.secret}")
 ENCRYPT=$FDE_DIR/tools/image/fde-encrypt_image.sh; PARAMS=$FDE_DIR/tools/image/td_boot_params.sh
 
 [ -f "$BASE" ] || { echo "image not found: $1" >&2; exit 1; }
 [ -x "$ENCRYPT" ] || { echo "not found: $ENCRYPT (FDE_DIR must be the full-disk-encryption folder)" >&2; exit 1; }
-for f in "$OVMF" "$KBS_CERT" "$KBS_ADMIN_TOKEN"; do [ -s "$f" ] || { echo "not found or empty: $f" >&2; exit 1; }; done
+for f in "$OVMF" "$KBS_CERT" "$KBS_ADMIN_TOKEN" "$RESOURCE_POLICY"; do [ -s "$f" ] || { echo "not found or empty: $f" >&2; exit 1; }; done
+grep -q '^fde_bindings :=' "$RESOURCE_POLICY" && grep -q '^default allow := false' "$RESOURCE_POLICY" \
+  || { echo "RESOURCE_POLICY must be your copy of fde-resource-policy.rego: $RESOURCE_POLICY" >&2; exit 2; }
 command -v "$KBS_CLIENT" >/dev/null || { echo "kbs-client not found: $KBS_CLIENT" >&2; exit 1; }
 command -v qemu-img >/dev/null || { echo "qemu-img not found (apt install qemu-utils)" >&2; exit 1; }
 command -v openssl >/dev/null || { echo "openssl not found (apt install openssl)" >&2; exit 1; }
@@ -121,10 +125,13 @@ TD_IMAGE_PATH=\$TD_DIR/td-fde.qcow2
 EOF
 echo "$ID" > "$OUT/key_id"
 
-# 3. the key into Trustee (kbs-client prints the stored value: keep its output away). The binding resource
-#    policy must already be in Trustee (fde-resource-policy.rego, uploaded before this script runs).
-"$KBS_CLIENT" --url "$KBS_URL" --cert-file "$KBS_CERT" config --admin-token-file "$KBS_ADMIN_TOKEN" \
-  set-resource --path "$ID" --resource-file "$SECRET_DIR/k_rfs.hex" > /dev/null \
+# 3. the binding resource policy, then the key into Trustee (kbs-client prints the stored value: keep its output
+#    away). If the policy upload fails, the key isn't stored.
+kbs() { "$KBS_CLIENT" --url "$KBS_URL" --cert-file "$KBS_CERT" config --admin-token-file "$KBS_ADMIN_TOKEN" "$@"; }
+kbs set-resource-policy --policy-file "$RESOURCE_POLICY" > /dev/null \
+  || { echo "uploading RESOURCE_POLICY failed (check KBS_URL, KBS_CERT, KBS_ADMIN_TOKEN, proxy settings): key not stored" >&2; exit 1; }
+echo "resource policy uploaded: $RESOURCE_POLICY"
+kbs set-resource --path "$ID" --resource-file "$SECRET_DIR/k_rfs.hex" > /dev/null \
   || { echo "storing the key in Trustee failed (check KBS_URL, KBS_CERT, KBS_ADMIN_TOKEN, proxy settings)" >&2; exit 1; }
 echo "key stored in Trustee: $ID"
 

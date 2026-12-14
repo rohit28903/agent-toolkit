@@ -92,7 +92,7 @@ The platform's evaluation Trustee isn't made HTTPS: its attestation pod can't ta
 | [`fde-attestation-policy.rego`](intel-tdx/fde-attestation-policy.rego) | disk-key Trustee | Grades a TD by its approved measurements |
 | [`fde-resource-policy.rego`](intel-tdx/fde-resource-policy.rego) | disk-key Trustee | Releases each key only to its own image |
 | [`harden-image.sh`](intel-tdx/harden-image.sh) | preparation host | Removes the host's ways in from a copy of the image |
-| [`make-encrypted-image.sh`](intel-tdx/make-encrypted-image.sh) | preparation host | Makes the key, encrypts the image with FDE, stores the key in Trustee |
+| [`make-encrypted-image.sh`](intel-tdx/make-encrypted-image.sh) | preparation host | Makes the key, encrypts the image with FDE, uploads the resource policy and then stores the key in Trustee |
 | [`encrypt-data-disk.sh`](intel-tdx/encrypt-data-disk.sh) | inside the TD | Encrypts the data disk on the first boot |
 
 ## 1. Set up the disk-key Trustee
@@ -140,14 +140,17 @@ Behind a proxy, add the Trustee host to `no_proxy`.
 
 ### Upload the policies before any key is stored
 
-Trustee's default resource policy releases every resource to any TEE. So upload the binding resource policy **before** step 4 stores the disk key, together with the attestation policy:
+Trustee's default resource policy releases every resource to any TEE. So the binding resource policy must be in Trustee **before** step 4 stores the disk key. Upload it now, together with the attestation policy:
 
 ```bash
 mkdir -m 700 -p ~/td-build && cd ~/td-build
 cp "$TDX_DOCS/fde-resource-policy.rego" .      # your copy: you add each image's row in step 6
+export RESOURCE_POLICY=$PWD/fde-resource-policy.rego
 kbs set-attestation-policy --type rego --id default_cpu --policy-file "$TDX_DOCS/fde-attestation-policy.rego"
-kbs set-resource-policy --policy-file fde-resource-policy.rego
+kbs set-resource-policy --policy-file "$RESOURCE_POLICY"
 ```
+
+`make-encrypted-image.sh` enforces the order: it needs `RESOURCE_POLICY` and uploads that file again right before it stores a key. If the upload fails, it stores no key.
 
 - **The attestation policy** ([`fde-attestation-policy.rego`](intel-tdx/fde-attestation-policy.rego)) grades a TD as approved (hardware 2, configuration 2, executables 3) only if all of these hold:
   - its quote is genuine, and Intel reports its TCB as `UpToDate`
@@ -158,7 +161,7 @@ kbs set-resource-policy --policy-file fde-resource-policy.rego
 - **The resource policy** ([`fde-resource-policy.rego`](intel-tdx/fde-resource-policy.rego)) releases `agtlk/fde/<id>` only to an approved TD whose quote shows exactly the `mr_seam`, `mr_td`, `rtmr_0`, `rtmr_1` and `rtmr_2` bound to `<id>`. This is the same binding that FDE's `fde-kbs-store-key` makes. Everything else is refused. The placeholder row releases nothing, and neither does a row that lacks one of the five values.
 
 > [!WARNING]
-> Each upload **replaces** the KBS's whole resource policy. Keep all your rows in the one file.
+> Each upload **replaces** the KBS's whole resource policy, the one in step 4 too. Keep all your rows in the one file, and give that file as `RESOURCE_POLICY` for every image.
 
 ## 2. Build Intel's FDE tool and the base image
 
@@ -216,7 +219,7 @@ The script refuses to run while other users can read the key in `/proc` ([Before
 
 1. makes a 512-bit disk key and a key id `agtlk/fde/root-<16 hex digits>`, kept in `td-encrypted.secret/`
 2. runs FDE's `fde-encrypt_image.sh` with a 30 GB root partition (`ROOT_SIZE=…GB` changes it). FDE opens `td-hardened.qcow2` read-write while it runs: it is a working copy.
-3. stores the key in the disk-key Trustee with `kbs-client`. It accepts only an `https://` KBS URL.
+3. uploads `RESOURCE_POLICY` to the disk-key Trustee, then stores the key there, with `kbs-client`. It accepts only an `https://` KBS URL.
 4. writes `td-encrypted/` for the TDX host: `OVMF_FDE.fd`, `vmlinuz`, `initrd.img`, `td-fde.qcow2`, `td_boot_params.sh`, `key_id`, `SHA256SUMS`. `td-fde.qcow2` takes about the root size on disk, because the integrity format writes every sector.
 
 It prints the key id and the `rtmr_2` value that this build's initrd gives. The key is never printed.
