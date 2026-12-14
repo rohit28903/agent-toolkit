@@ -3,14 +3,18 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Inside the encrypted TD, as root, once, on its first boot and before Kubernetes is installed: the TD encrypts
-# its own data disk (the second virtio disk, serial "stackdata") and moves the cluster's data onto it.
+# its own data disk (the second virtio disk, serial "stackdata") and puts the cluster's data folders on it.
+# It moves no data: it stops if a folder already holds data or if containerd, the kubelet or etcd runs.
 #   - LUKS2 with integrity (aes-xts-plain64 + hmac-sha256, 4096-byte sectors, like the FDE root disk): the host can
 #     neither read nor silently change sectors (a changed sector gives an I/O error, not wrong data)
 #   - the key: 64 random bytes made here, in /etc/luks/stackdata.key (root only), on the encrypted root disk.
-#     The host never sees it, and the root disk opens only after attestation
+#     The root disk opens only after attestation (but see "The known gap" in intel-tdx-encrypted-disks.md)
 #   - a crypttab entry (not in the initramfs: the TD boots the measured initramfs built by FDE; root doesn't need
-#     this disk), "nofail": a missing data disk doesn't stop the boot
-#   - /data, with bind mounts for containerd, kubelet, etcd and the local-path volumes
+#     this disk)
+#   - /data, with bind mounts for containerd, kubelet, etcd and the local-path volumes. The bind mounts have no
+#     "nofail", and containerd, the kubelet and etcd get RequiresMountsFor= drop-ins: if the data disk doesn't
+#     open, they don't start on empty folders of the root disk (etcd would start with an empty database).
+#     The boot then stops in emergency mode, without SSH, until the data disk is back
 # The integrity format writes every sector once: about 18 minutes for 400 GB.
 # Usage: encrypt-data-disk.sh [--yes]   (without --yes it only checks and prints what it would do)
 #   DEV=<device> overrides the data disk (default /dev/disk/by-id/virtio-stackdata)
@@ -18,7 +22,7 @@
 set -euo pipefail
 
 case "${1:-}" in
-  -h|--help) sed -n '5,17s/^# \{0,1\}//p' "$0"; exit 0;;
+  -h|--help) sed -n '5,21s/^# \{0,1\}//p' "$0"; exit 0;;
   ""|--yes) ;;
   *) echo "usage: $0 [--yes]" >&2; exit 2;;
 esac
@@ -26,9 +30,24 @@ DEV=${DEV:-/dev/disk/by-id/virtio-stackdata}; NAME=stackdata; KEY=/etc/luks/stac
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
 
 echo "== TD check"
-grep -m2 -E "tdx: Guest detected|Memory Encryption Features active" <<<"$(dmesg)" || { echo "not a TD?" >&2; exit 1; }
+[ -c /dev/tdx_guest ] || { echo "no /dev/tdx_guest: not an Intel TDX TD" >&2; exit 1; }
 [[ $(findmnt -no SOURCE /) == /dev/mapper/* ]] || { echo "root is not on an encrypted device: stop" >&2; exit 1; }
 [ -e "$DEV" ] || { echo "data disk not found: $DEV" >&2; lsblk >&2; exit 1; }
+DIRS="/var/lib/containerd /var/lib/kubelet /var/lib/etcd /opt/local-path-provisioner"
+UNITS="containerd.service kubelet.service etcd.service"
+pending=
+for d in $DIRS; do
+  mountpoint -q "$d" && continue
+  pending=1
+  if [ -d "$d" ] && [ -n "$(ls -A "$d")" ]; then
+    echo "$d already holds data and is not on the data disk: run this before Kubernetes is installed" >&2; exit 1
+  fi
+done
+if [ -n "$pending" ]; then
+  for u in $UNITS; do
+    if systemctl is-active --quiet "$u"; then echo "$u is running: run this before Kubernetes is installed" >&2; exit 1; fi
+  done
+fi
 
 if cryptsetup isLuks "$DEV" 2>/dev/null; then
   echo "already LUKS: only opening + mounting"
@@ -51,17 +70,22 @@ mkdir -p /data
 grep -q "^/dev/mapper/$NAME " /etc/fstab || echo "/dev/mapper/$NAME /data ext4 defaults,nofail,x-systemd.requires=systemd-cryptsetup@$NAME.service 0 2" >> /etc/fstab
 systemctl daemon-reload
 mountpoint -q /data || mount /data
-for d in /var/lib/containerd /var/lib/kubelet /var/lib/etcd /opt/local-path-provisioner; do
+for d in $DIRS; do
   t=/data/$(echo "${d#/}" | tr / _)
   mkdir -p "$t" "$d"
-  grep -q " $d none bind" /etc/fstab || echo "$t $d none bind,nofail,x-systemd.requires=/data 0 0" >> /etc/fstab
+  grep -q " $d none bind" /etc/fstab || echo "$t $d none bind,x-systemd.requires=/data 0 0" >> /etc/fstab
   mountpoint -q "$d" || mount "$d"
+done
+# containerd, the kubelet and etcd start only when the data folders are mounted (the units may not exist yet)
+for u in $UNITS; do
+  install -d -m 755 "/etc/systemd/system/$u.d"
+  printf '[Unit]\nRequiresMountsFor=%s\n' "$DIRS" > "/etc/systemd/system/$u.d/10-stackdata.conf"
 done
 systemctl daemon-reload
 
 echo "== result"
 cryptsetup status $NAME | grep -E "type|cipher|integrity|device:"
 findmnt -no TARGET,SOURCE,SIZE /data
-for d in /var/lib/containerd /var/lib/kubelet /var/lib/etcd /opt/local-path-provisioner; do findmnt -no TARGET,SOURCE "$d"; done
+for d in $DIRS; do findmnt -no TARGET,SOURCE "$d"; done
 ls -l "$KEY"
 df -h / /data | tail -2

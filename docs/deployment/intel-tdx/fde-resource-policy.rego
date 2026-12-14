@@ -1,22 +1,22 @@
 # Copyright (C) 2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 #
-# Trustee KBS resource policy: release each encrypted TD's disk key only to that TD.
+# Trustee KBS resource policy for the disk-key Trustee: release each encrypted TD's disk key only to that TD.
 # Upload it with:
 #   kbs-client --url "$KBS_URL" --cert-file "$KBS_CERT" config --admin-token-file "$KBS_ADMIN_TOKEN" \
 #     set-resource-policy --policy-file fde-resource-policy.rego
-# It REPLACES the KBS's whole resource policy: keep (or add here) the rules for every other resource this
-# Trustee serves.
+# It REPLACES the KBS's whole resource policy. Upload it before the first disk key is stored: Trustee's default
+# resource policy releases every resource to any TEE.
 #
-#   agtlk/fde/<id>  -> only the TD bound to <id> in fde_bindings: its attestation token must be affirming, and
-#                      its quote must show exactly these measurements. rtmr_0 includes the KBS URL and key id
-#                      enrolled into the firmware, so each image has its own value.
-#   default/key/1   -> any approved TD (the platform's attestation check reads this test resource; delete the
-#                      rule if this Trustee doesn't serve it)
+#   agtlk/fde/<id>  -> only the TD bound to <id> in fde_bindings: its attestation result must be affirming
+#                      (fde-attestation-policy.rego), and its quote must show exactly the five bound measurements.
+#                      rtmr_0 includes the KBS URL and key id enrolled into the firmware, so each image has its
+#                      own value.
 #   anything else   -> refused
 #
-# A new encrypted image (new key id) needs a new row in fde_bindings, with the values from its first boot,
-# which this policy refuses (see "Approve the image's measurements" in intel-tdx-encrypted-disks.md).
+# A row that lacks any of the five measurements releases nothing, and so does the placeholder row below.
+# A new encrypted image (new key id) needs a new row, with the values from its first boot, which this policy
+# refuses (see "Approve the image's measurements" in intel-tdx-encrypted-disks.md).
 package policy
 
 import rego.v1
@@ -29,10 +29,11 @@ body := cpu.ear_attester_claims.claims.quote.body
 
 path := data["resource-path"]
 
-# An approved Intel TDX TD: the attestation policy "default" graded it hardware 2 (genuine, up to date),
-# configuration 2 (approved configuration) and executables 3 (approved firmware, kernel, initrd, command line).
-# Adjust this rule if your attestation policy grades approved TDs differently; the binding below doesn't depend
-# on it.
+# The measurements every binding row must name.
+bound_measurements := {"mr_seam", "mr_td", "rtmr_0", "rtmr_1", "rtmr_2"}
+
+# An approved Intel TDX TD: the attestation policy (fde-attestation-policy.rego, uploaded as "default_cpu")
+# graded it hardware 2, configuration 2 and executables 3.
 approved_td if {
 	data.plugin == "resource"
 	cpu.ear_status == "affirming"
@@ -61,16 +62,11 @@ fde_bindings := {
 
 allow if {
 	approved_td
-	path == ["default", "key", "1"]
-}
-
-allow if {
-	approved_td
 	count(path) == 3
 	path[0] == "agtlk"
 	path[1] == "fde"
 	want := fde_bindings[path[2]]
-	every k, v in want {
-		body[k] == v
+	every k in bound_measurements {
+		body[k] == want[k]
 	}
 }

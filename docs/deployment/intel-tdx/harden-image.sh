@@ -11,14 +11,17 @@
 #   - SSH: public key only, root only, with your key; fresh SSH host keys (so you can pin the TD's key)
 #   - no login prompt on any console: every getty is masked (the host holds the serial console)
 #   - cloud-init off: otherwise the host could attach a seed disk at boot that adds a password or a key
-#   - the start-up ramdisk powers off instead of opening a shell when it fails
-#     (second layer; the first is "panic=-1" on the kernel command line)
+#   - the start-up ramdisk powers off instead of opening a shell when it fails. This hook is in the initrd, which
+#     attestation measures; "panic=-1" on the kernel command line is not measured with Canonical's OVMF.tdx.fd
 #   - no qemu_fw_cfg module: fw_cfg is an unmeasured host input
 #   - an nftables table that closes the node's ports to the host network: on the TD's network card only
-#     SSH 22, HTTP 80, HTTPS 443, DHCP and ICMP come in (pod and cluster traffic is not affected)
+#     SSH 22, HTTP 80, HTTPS 443, DHCP and ICMP come in (pod and cluster traffic is not affected). The card is
+#     matched by its name, enp* (virtio-net on QEMU's q35 machine): edit td-input.nft below for another name
 #
 # Usage: harden-image.sh <base.qcow2> <hardened.qcow2> <ssh-public-key-file>
 # Writes <hardened.qcow2>.ssh_host_ed25519_key.pub: the TD's SSH host key, for your known_hosts.
+# <hardened.qcow2> is not encrypted and holds the TD's SSH host private keys: it is made readable by root only.
+# Delete it once the encrypted image is made.
 # Needs: libguestfs-tools (virt-customize, virt-cat, virt-ls), ssh-keygen.
 set -euo pipefail
 
@@ -38,11 +41,13 @@ IN=$1; OUT=$2; PUB=$3
 [ -s "$PUB" ] || { echo "SSH public key file not found or empty: $PUB" >&2; exit 1; }
 if grep -q PRIVATE "$PUB"; then echo "$PUB holds a PRIVATE key: give the .pub file" >&2; exit 1; fi
 [ "$(readlink -f "$IN")" != "$(readlink -f "$OUT")" ] || { echo "the output must be a copy, not the base image" >&2; exit 1; }
+[ ! -e "$OUT" ] || { echo "$OUT exists: remove it first, or give another name" >&2; exit 1; }
 for t in virt-customize virt-cat virt-ls ssh-keygen; do
   command -v "$t" >/dev/null || { echo "missing: $t (apt install libguestfs-tools openssh-client)" >&2; exit 1; }
 done
 
-cp --sparse=always "$IN" "$OUT"
+# the copy holds the SSH host private keys and no disk encryption yet: root only
+(umask 077; cp --sparse=always "$IN" "$OUT"); chmod 600 "$OUT"
 
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 
@@ -115,6 +120,7 @@ echo "== hardening $OUT"
 # The commands run inside the image: $u is expanded there, not here.
 # shellcheck disable=SC2016
 virt-customize -q -a "$OUT" \
+  --run-command 'test -x /usr/sbin/nft || { echo "nft not in the image (install nftables in it)" >&2; exit 1; }' \
   --run-command 'usermod -p "*" root && (userdel -r tdx 2>/dev/null || true) && rm -f /etc/sudoers.d/90-cloud-init-users && (groupdel lxd 2>/dev/null || true)' \
   --ssh-inject "root:file:$PUB" \
   --upload "$T/sshd.conf:/etc/ssh/sshd_config.d/00-hardening.conf" \
@@ -136,9 +142,14 @@ virt-customize -q -a "$OUT" \
 virt-cat -a "$OUT" /etc/ssh/ssh_host_ed25519_key.pub > "$OUT.ssh_host_ed25519_key.pub"
 
 echo "== check (inside the image)"
-virt-cat -a "$OUT" /etc/shadow | awk -F: '$1=="root"||$1=="tdx"{print $1, "password field:", ($2 ~ /^\$/ ? "HAS-PASSWORD" : $2)}'
+# fails if any account still has a password, or if the user tdx is still there
+virt-cat -a "$OUT" /etc/shadow | awk -F: '
+  $1=="root"||$1=="tdx" {print $1, "password field:", ($2 ~ /^\$/ ? "HAS-PASSWORD" : $2)}
+  $2 ~ /^\$/ {print "account with a password: " $1 > "/dev/stderr"; bad=1}
+  $1=="tdx" {print "the user tdx is still there" > "/dev/stderr"; bad=1}
+  END {exit bad}' || { echo "check failed: $OUT is not hardened; delete it" >&2; exit 1; }
 echo "sudoers.d: $(virt-ls -a "$OUT" /etc/sudoers.d/ | tr '\n' ' ')"
-virt-ls -l -a "$OUT" /etc/systemd/system/ | awk '/getty|cloud-/{print $NF, $(NF-2)}'
+virt-ls -l -a "$OUT" /etc/systemd/system/ | awk '$1 ~ /^l/ && /getty|cloud-/{print $NF, $(NF-2)}'
 virt-cat -a "$OUT" /root/.ssh/authorized_keys | awk '{print "authorized key:", $1, $3}'
 echo "TD host key: $(ssh-keygen -lf "$OUT.ssh_host_ed25519_key.pub")"
 echo "host key file for your known_hosts: $OUT.ssh_host_ed25519_key.pub"
