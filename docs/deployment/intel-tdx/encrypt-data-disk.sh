@@ -11,10 +11,10 @@
 #     The root disk opens only after attestation (but see "The known gap" in intel-tdx-encrypted-disks.md)
 #   - a crypttab entry (not in the initramfs: the TD boots the measured initramfs built by FDE; root doesn't need
 #     this disk)
-#   - /data, with bind mounts for containerd, kubelet, etcd and the local-path volumes. The bind mounts have no
-#     "nofail", and containerd, the kubelet and etcd get RequiresMountsFor= drop-ins: if the data disk doesn't
-#     open, they don't start on empty folders of the root disk (etcd would start with an empty database).
-#     The boot then stops in emergency mode, without SSH, until the data disk is back
+#   - /data, with bind mounts for containerd, kubelet, etcd and the local-path volumes ("nofail": the boot goes
+#     on and SSH stays reachable), and containerd, the kubelet and etcd get RequiresMountsFor= drop-ins: if the
+#     data disk doesn't open, they don't start on empty folders of the root disk (etcd would start with an
+#     empty database). Bring the data disk back, then reboot or start the mounts and services
 # The integrity format writes every sector once: about 18 minutes for 400 GB.
 # Usage: encrypt-data-disk.sh [--yes]   (without --yes it only checks and prints what it would do)
 #   DEV=<device> overrides the data disk (default /dev/disk/by-id/virtio-stackdata)
@@ -73,7 +73,7 @@ mountpoint -q /data || mount /data
 for d in $DIRS; do
   t=/data/$(echo "${d#/}" | tr / _)
   mkdir -p "$t" "$d"
-  grep -q " $d none bind" /etc/fstab || echo "$t $d none bind,x-systemd.requires=/data 0 0" >> /etc/fstab
+  grep -q " $d none bind" /etc/fstab || echo "$t $d none bind,nofail,x-systemd.requires=/data 0 0" >> /etc/fstab
   mountpoint -q "$d" || mount "$d"
 done
 # containerd, the kubelet and etcd start only when the data folders are mounted (the units may not exist yet)

@@ -369,7 +369,7 @@ Inside the TD, before you install Kubernetes, copy [`encrypt-data-disk.sh`](inte
 
 It formats the data disk as LUKS2 with integrity (`aes-xts-plain64` + `hmac-sha256`, 4096-byte sectors). The key is 64 random bytes in `/etc/luks/stackdata.key`, on the encrypted root disk. The script mounts the disk on `/data` and bind-mounts the folders of containerd, the kubelet, etcd and the local-path volumes onto it. It moves no data: it stops if one of these folders already holds data, or if containerd, the kubelet or etcd runs. Running it again only opens and mounts the disk.
 
-containerd, the kubelet and etcd start only when these folders are mounted. If the data disk doesn't open at a later boot, they don't start on empty folders of the root disk. The boot stops in emergency mode, without SSH, until the data disk is back.
+containerd, the kubelet and etcd start only when these folders are mounted. If the data disk doesn't open at a later boot, they don't start on empty folders of the root disk. The rest of the boot goes on, so SSH stays reachable; bring the data disk back, then reboot.
 
 ## 8. Install the Agent Toolkit
 
