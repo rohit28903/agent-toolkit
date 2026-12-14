@@ -26,7 +26,7 @@ The host is the server operator: whoever has root on the machine that runs the T
 
 ### The known gap
 
-Canonical's TDX firmware (`OVMF.tdx.fd` from `ovmf 2024.02-3+tdx1.0`) does not measure the kernel or its command line when QEMU boots the kernel directly, as FDE does. Attestation sees the firmware and the initrd, nothing else of the boot. A host can keep the genuine initrd, which unlocks the root disk, and boot its own kernel, or the genuine kernel with its own command line. For example, `init=/bin/sh` gives the host a root shell on the serial console once the root disk is open. Trustee still releases the key.
+Canonical's TDX firmware (`OVMF.tdx.fd` from `ovmf 2024.02-3+tdx1.0`) does not measure the kernel or its command line when QEMU boots the kernel directly, as FDE does. Attestation sees the firmware and the initrd, nothing else of the boot. The basic setup isn't affected in the same way: it boots through the image's boot loader, where `RTMR2` covers the kernel, the initrd and the command line ([Intel® TDX](intel-tdx.md#what-is-and-isnt-protected)). A host can keep the genuine initrd, which unlocks the root disk, and boot its own kernel, or the genuine kernel with its own command line. For example, `init=/bin/sh` gives the host a root shell on the serial console once the root disk is open. Trustee still releases the key.
 
 From there the host can read and change both disks (the data disk's key, `/etc/luks/stackdata.key`, is on the root disk) and add its own logins. So against such a host, `panic=-1`, the masked consoles and the SSH rules don't help either.
 
@@ -256,7 +256,7 @@ The boot is FDE's `boot_td.sh` with these changes:
 
 | Change | Why |
 |---|---|
-| `panic=-1` on the kernel command line | A failure in the initramfs stops the TD at once instead of opening a shell on the serial console, which the host holds. A safeguard only: the firmware doesn't measure the command line ([the known gap](#the-known-gap)), so a host can remove it. The measured layer is the initramfs hook from step 3. |
+| `panic=-1` on the kernel command line | A failure in the initramfs stops the TD at once instead of opening a shell on the serial console, which the host holds. A safeguard only: in direct boot the firmware doesn't measure the command line ([the known gap](#the-known-gap)), so a host can remove it. The measured layer is the initramfs hook from step 3. |
 | `-no-reboot` | A refused boot stops the TD instead of looping |
 | No `vhost-vsock-pci` device | No extra channel into the TD. The quote service is reached by QEMU on the host side, which the TD doesn't see. |
 | The data disk with serial `stackdata` | `encrypt-data-disk.sh` finds it by that serial |
@@ -290,7 +290,7 @@ qemu-system-x86_64 \
 echo "started; serial log: $PWD/$NAME-serial.log"
 ```
 
-Size the TD as in [Intel® TDX](intel-tdx.md). Tested: 64 vCPUs and 256 GB of memory. Then keep the command fixed: `rtmr_0` covers the TD's virtual hardware, so changing the memory, the vCPU count, the disks or the network card changes the measurements and needs a new approval (step 6). The kernel command line isn't measured with this firmware.
+Size the TD as in [Intel® TDX](intel-tdx.md). Tested: 64 vCPUs and 256 GB of memory. Then keep the command fixed: `rtmr_0` covers the TD's virtual hardware, so changing the memory, the vCPU count, the disks or the network card changes the measurements and needs a new approval (step 6). The kernel command line isn't measured in this direct boot.
 
 To stop the TD: `sudo kill "$(sudo cat td-agtlk.pid)"`.
 
