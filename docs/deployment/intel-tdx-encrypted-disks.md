@@ -153,7 +153,7 @@ kbs set-resource-policy --policy-file fde-resource-policy.rego
   - its quote is genuine, and Intel reports its TCB as `UpToDate`
   - it is not a debug TD
   - all eight measurements are in the reference values you approve in step 6
-  
+
   If Intel reports your platform as `OutOfDate` and you accept that until you update it, the file has a commented rule for it.
 - **The resource policy** ([`fde-resource-policy.rego`](intel-tdx/fde-resource-policy.rego)) releases `agtlk/fde/<id>` only to an approved TD whose quote shows exactly the `mr_seam`, `mr_td`, `rtmr_0`, `rtmr_1` and `rtmr_2` bound to `<id>`. This is the same binding that FDE's `fde-kbs-store-key` makes. Everything else is refused. The placeholder row releases nothing, and neither does a row that lacks one of the five values.
 
