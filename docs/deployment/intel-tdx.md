@@ -4,7 +4,7 @@
 
 Run the whole Agent Toolkit, Kubernetes included, inside one Intel® Trust Domain Extensions (Intel® TDX) **Trust Domain (TD)**. A TD is a virtual machine whose memory the CPU encrypts, so the host (the operating system, the hypervisor, and whoever administers them) cannot read it. Before the install continues, the cluster proves to an external **Trustee** (the Confidential Containers attestation service) that it runs in a genuine TD. This check is called **attestation**.
 
-This page covers what is specific to the Agent Toolkit: two settings, the checks after install, what is protected, and the known limits. Preparing the TDX host, the TD, and Trustee is documented once, in Toolkit Manager: [Intel® TDX attestation with an external Trustee](https://github.com/intel/toolkit-manager/blob/main/docs/configuration/tdx_attestation.md).
+This page covers what is specific to the Agent Toolkit: two settings, the checks after install, what is protected, and the known limits. It needs Toolkit Manager's Intel® TDX mode (`tdx_enabled`). Preparing the TDX host, the TD, and Trustee is documented once, in Toolkit Manager: [Intel® TDX attestation with an external Trustee](https://github.com/intel/toolkit-manager/blob/main/docs/configuration/tdx-attestation.md).
 
 ## How it fits together
 
@@ -22,7 +22,7 @@ The TD is the only Kubernetes node. Everything on it, including the agent sandbo
 
 ## Before you start
 
-1. Prepare the host, the TD, and Trustee with [Intel® TDX attestation with an external Trustee](https://github.com/intel/toolkit-manager/blob/main/docs/configuration/tdx_attestation.md). Intel TDX needs a bare-metal host; nested virtualization is not supported.
+1. Prepare the host, the TD, and Trustee with [Intel® TDX attestation with an external Trustee](https://github.com/intel/toolkit-manager/blob/main/docs/configuration/tdx-attestation.md). Intel TDX needs a bare-metal host; nested virtualization is not supported.
 2. Size the TD for the stack. This setup was tested with an Ubuntu 24.04 TD built and started with Canonical's tools ([canonical/tdx](https://github.com/canonical/tdx), `run_td`): **64 vCPUs and 256 GB of memory**. The [Prerequisites](../getting-started/prerequisites.md) apply to the TD as they would to a server, including the disk space.
 3. Inside the TD, follow the [single-node quickstart](../getting-started/quickstart.md) up to `install`. The TD is the one host.
 
@@ -38,7 +38,7 @@ kbs_address: "http://<trustee-host-or-ip>:8080"
 kubernetes_cpu_policy: "nri-balloons"   # the default: leave it
 ```
 
-`tdx_enabled` and `kbs_address` are explained in the [Toolkit Manager guide](https://github.com/intel/toolkit-manager/blob/main/docs/configuration/tdx_attestation.md). Keep the default CPU policy, `nri-balloons`: it pins each model to its own CPUs, which model serving needs.
+`tdx_enabled` and `kbs_address` are explained in the [Toolkit Manager guide](https://github.com/intel/toolkit-manager/blob/main/docs/configuration/tdx-attestation.md). Keep the default CPU policy, `nri-balloons`: it pins each model to its own CPUs, which model serving needs.
 
 > [!WARNING]
 > Do not switch to `kubernetes_cpu_policy: best-effort` for TDX. Without CPU pinning, each vLLM pod sees all CPUs of the TD under a small CPU quota, starts far more threads than it can run, and is throttled. Measured in a 64-vCPU TD: the guard model took 17–41 s per prompt with `best-effort` and 0.7 s with `nri-balloons`. With the default guardrail on, every chat goes through the guard model first, so chats slow down the same way.
@@ -104,12 +104,12 @@ On the TD itself, `ls -l /dev/tdx_guest` shows the device.
 
 ## What is and isn't protected
 
-The basic setup on this page protects the TD's memory. It does not protect the TD's disk or close the host's ways to log in. The [optional chapter: encrypted disks and no host logins](intel-tdx-encrypted-disks.md) closes those two.
+The basic setup on this page protects the TD's memory. It does not protect the TD's disk or close the host's ways to log in. The [optional chapter: encrypted disks and no host logins](intel-tdx-encrypted-disks.md) closes most of those two; a known firmware gap remains (the last row).
 
 | Threat | Basic setup | Why |
 |---|---|---|
 | The host reads the TD's memory (prompts, answers, model data, sandbox code at run time) | **Protected** | Intel TDX encrypts the TD's memory with a key the host never sees |
-| The stack is installed outside a genuine TD | **Protected** | The install stops unless the attestation pod proves to Trustee that it runs in a genuine TD. In this basic setup Trustee releases no key that the workloads depend on; with encrypted disks, the disk key is released only after attestation |
+| The stack is installed outside a genuine TD by mistake | **Detected** | The install stops unless the attestation pod gets Trustee's test resource after attestation. This catches a misconfigured or non-TDX machine. It is a check, not a control against a malicious host: nothing in the stack depends on the test resource, and the evaluation Trustee speaks plain HTTP. With encrypted disks, the disk key is the control: a separate Trustee releases it only after attestation |
 | The host reads or changes the TD's disk | **Not protected** | The TD's disk is a plain image file on the host. Model weights, databases, logs, and configuration on it are readable and changeable |
 | The host logs in to the TD | **Not protected** | Canonical's TD image has default passwords and a console login, and the SSH key used to set up the TD is usually kept on the host |
 | A sandbox escapes to the rest of the cluster | **Not protected by TDX** | Sandboxes are plain containers inside the TD. There is no virtual-machine boundary per sandbox, so an escape reaches the cluster inside the TD. The usual Kubernetes isolation applies ([Agent sandbox](../reference/agent-sandbox.md)) |
@@ -143,7 +143,7 @@ containerd_registries_mirrors:
 ## Next steps
 
 - [Optional: encrypted disks and no host logins](intel-tdx-encrypted-disks.md)
-- [Intel® TDX attestation with an external Trustee](https://github.com/intel/toolkit-manager/blob/main/docs/configuration/tdx_attestation.md): host, TD, and Trustee setup in Toolkit Manager
+- [Intel® TDX attestation with an external Trustee](https://github.com/intel/toolkit-manager/blob/main/docs/configuration/tdx-attestation.md): host, TD, and Trustee setup in Toolkit Manager
 - [Agent sandbox](../reference/agent-sandbox.md): templates, warm pool, and the SDK
 - [Troubleshooting](../faq-and-troubleshooting/troubleshooting.md): failed installs and pods
 
