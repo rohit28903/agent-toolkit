@@ -337,7 +337,7 @@ The first boot is refused: Trustee doesn't know the image yet. The serial log `t
 
 Approve again whenever the measurements change:
 
-- a new image: new key id, so add a row to `fde_bindings`
+- a new image: new key id, so add a row to `fde_bindings`, and add its `rtmr_1` and `rtmr_2` to the platform's Trustee ([step 8](#8-install-the-agent-toolkit))
 - a changed boot command
 - a new firmware
 - a TDX module update (`mr_seam`)
@@ -373,7 +373,19 @@ containerd, the kubelet and etcd start only when these folders are mounted. If t
 
 ## 8. Install the Agent Toolkit
 
-Install the platform and the Agent Toolkit inside the TD as in [Intel® TDX](intel-tdx.md), working over the `ssh -J` session. Nothing in the install changes. The install's attestation still goes to the platform's Trustee (`kbs_address`). The disk-key Trustee is used only at boot.
+Install the platform and the Agent Toolkit inside the TD as in [Intel® TDX](intel-tdx.md), working over the `ssh -J` session. The install's attestation still goes to the platform's Trustee (`kbs_address`). The disk-key Trustee is used only at boot.
+
+**First approve the encrypted TD in the platform's Trustee.** That Trustee checks `RTMR1` and `RTMR2` against the reference values of the basic TD. The encrypted TD boots FDE's kernel and initrd directly, so its values differ, and the install's attestation would fail. On the platform's Trustee host:
+
+1. Add this image's `rtmr_1` and `rtmr_2`, printed in [step 6](#6-approve-the-images-measurements), to `kbs/data/reference-values/reference_value/rtmr_1` and `rtmr_2`, as additional entries in `value`. Keep the values that are there, the basic TD's:
+
+   ```json
+   "value": ["<rtmr_1 of the basic TD>", "<rtmr_1 of the encrypted TD>"]
+   ```
+
+2. Restart RVPS: `docker compose restart rvps` ([Create the reference values](https://github.com/intel/toolkit-manager/blob/main/docs/configuration/tdx-attestation.md#create-the-reference-values)).
+
+Repeat this for every new image.
 
 ## Operate the TD without host logins
 
