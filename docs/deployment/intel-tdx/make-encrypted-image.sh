@@ -57,8 +57,9 @@ ENCRYPT=$FDE_DIR/tools/image/fde-encrypt_image.sh; PARAMS=$FDE_DIR/tools/image/t
 [ -f "$BASE" ] || { echo "image not found: $1" >&2; exit 1; }
 [ -x "$ENCRYPT" ] || { echo "not found: $ENCRYPT (FDE_DIR must be the full-disk-encryption folder)" >&2; exit 1; }
 for f in "$OVMF" "$KBS_CERT" "$KBS_ADMIN_TOKEN" "$RESOURCE_POLICY"; do [ -s "$f" ] || { echo "not found or empty: $f" >&2; exit 1; }; done
-grep -q '^fde_bindings :=' "$RESOURCE_POLICY" && grep -q '^default allow := false' "$RESOURCE_POLICY" \
-  || { echo "RESOURCE_POLICY must be your copy of fde-resource-policy.rego: $RESOURCE_POLICY" >&2; exit 2; }
+if ! grep -q '^fde_bindings :=' "$RESOURCE_POLICY" || ! grep -q '^default allow := false' "$RESOURCE_POLICY"; then
+  echo "RESOURCE_POLICY must be your copy of fde-resource-policy.rego: $RESOURCE_POLICY" >&2; exit 2
+fi
 command -v "$KBS_CLIENT" >/dev/null || { echo "kbs-client not found: $KBS_CLIENT" >&2; exit 1; }
 command -v qemu-img >/dev/null || { echo "qemu-img not found (apt install qemu-utils)" >&2; exit 1; }
 command -v openssl >/dev/null || { echo "openssl not found (apt install openssl)" >&2; exit 1; }
