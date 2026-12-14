@@ -444,6 +444,13 @@ Repeat this for every new image.
 | Platform's Trustee | as in Toolkit Manager's guide (commit `8b0f078`, after v0.23.0) |
 | TD | 64 vCPUs, 256 GB memory, 30 GB root, 400 GB data disk |
 
+The tested setup used the same steps with earlier versions of the helpers. These parts of the published helpers haven't run end to end yet:
+
+- `setup-disk-trustee.sh` as a whole. The tested disk-key Trustee ran the same images and configuration, started by an earlier script
+- the AS-log parser in step 6
+- `encrypt-data-disk.sh`'s refusals (a folder with data, a running service, an unfinished format) and its `RequiresMountsFor=` drop-ins
+- `make-encrypted-image.sh`'s uploads to Trustee (the resource policy, then the key). The rest of it, and `harden-image.sh`, ran for real, with a stand-in for `kbs-client`
+
 ---
 
 *Intel, the Intel logo, and other Intel marks are trademarks of Intel Corporation or its subsidiaries.*
