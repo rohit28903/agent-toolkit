@@ -17,7 +17,7 @@ The host is the server operator: whoever has root on the machine that runs the T
 |---|---|---|---|
 | read the TD's memory? | no | no | 0 hits of a marker in 257 GB of the TD's process memory |
 | read the disk files? | **yes** | no, except through the known gap | the same marker: 200 hits on a plain TD's disk; 0 hits in the encrypted root (30 GB) and data disk (400 GB) |
-| change disk sectors without notice? | yes | no, except through the known gap: integrity checks turn a changed sector into a read error | – |
+| change disk sectors without notice? | yes | no, except through the known gap and except putting back an older copy of a sector: integrity checks turn a changed sector into a read error | – |
 | log in (SSH keys on the host, passwords, serial console)? | **yes** | no, except through the known gap | every private key found on the host refused, no password method offered, no console prompt |
 | boot a changed initrd to get the disk key? | – | no: Trustee refuses the key | refused |
 | **boot its own kernel or kernel command line with the genuine initrd, and get the key?** | – | **yes: the known gap** | key released |
@@ -47,7 +47,7 @@ It doesn't protect against a host that boots its own kernel or command line.
   - `mr_seam`, `mr_td` and `rtmr_1` change only with a new TDX module or firmware: compare them with the values of TDs you approved before on the same host.
 - **systemd's confidential-VM check.** systemd 255 in the TD can read system credentials, such as SSH keys or `tmpfiles` rules, from SMBIOS tables. The host sets them, and attestation doesn't measure them. systemd skips them in a confidential VM (it detects Intel TDX). This guide relies on that check, which wasn't tested live. The other such channel, `fw_cfg`, is closed by `harden-image.sh`.
 
-The Agent Toolkit works the same inside the encrypted TD. Chat responses were about 10 to 15 % slower in testing: the integrity-checked disks cost time, and the models load from the data disk.
+The Agent Toolkit works the same inside the encrypted TD. Chat responses were from about as fast to about 15 % slower in testing (two encrypted TDs): the integrity-checked disks cost time, and the models load from the data disk.
 
 ## How it works
 
@@ -148,8 +148,9 @@ Trustee's default resource policy releases every resource to any TEE. So the bin
 ```bash
 mkdir -m 700 -p ~/td-build && cd ~/td-build
 cp "$TDX_DOCS/fde-resource-policy.rego" .      # your copy: you add each image's row in step 6
+cp "$TDX_DOCS/fde-attestation-policy.rego" .   # your copy: edit it here if you need the OutOfDate rule (below)
 export RESOURCE_POLICY=$PWD/fde-resource-policy.rego
-kbs set-attestation-policy --type rego --id default_cpu --policy-file "$TDX_DOCS/fde-attestation-policy.rego"
+kbs set-attestation-policy --type rego --id default_cpu --policy-file fde-attestation-policy.rego
 kbs set-resource-policy --policy-file "$RESOURCE_POLICY"
 ```
 
@@ -160,7 +161,7 @@ kbs set-resource-policy --policy-file "$RESOURCE_POLICY"
   - it is not a debug TD
   - all eight measurements are in the reference values you approve in step 6
 
-  If Intel reports your platform as `OutOfDate` and you accept that until you update it, the file has a commented rule for it.
+  If Intel reports your platform as `OutOfDate` and you accept that until you update it, the file has a commented rule for it: turn it on in your copy and upload it again.
 - **The resource policy** ([`fde-resource-policy.rego`](intel-tdx/fde-resource-policy.rego)) releases `agtlk/fde/<id>` only to an approved TD whose quote shows exactly the `mr_seam`, `mr_td`, `rtmr_0`, `rtmr_1` and `rtmr_2` bound to `<id>`. This is the same binding that FDE's `fde-kbs-store-key` makes. Everything else is refused. The placeholder row releases nothing, and neither does a row that lacks one of the five values.
 
 > [!WARNING]
@@ -202,7 +203,7 @@ sudo "$TDX_DOCS/harden-image.sh" "$FDE_DIR/canonical-tdx/guest-tools/image/tdx-g
 The script hardens a copy and leaves the base image unchanged:
 
 - `root` gets no password. The image's default user `tdx` is removed. The script fails if any account still has a password.
-- Every console login prompt is masked.
+- Every console login prompt is masked, and so are systemd's debug shell and the QEMU guest agent.
 - cloud-init is off. Otherwise the host could attach a seed disk that adds a password or a key.
 - SSH accepts only your public key, only for `root`. The TD gets fresh SSH host keys.
 - The initramfs powers off instead of opening a shell when it fails. This hook is in the initrd, which attestation measures.
@@ -317,7 +318,7 @@ The first boot is refused: Trustee doesn't know the image yet. The serial log `t
    With Docker, use `sudo docker logs`. Check the boot time against the log line's timestamp, allowing for a clock difference between the two hosts, so that you approve your TD and not another one.
 
    Copy the printed lines to the preparation host: the next steps edit your policy file and `refvals.json` there, in `~/td-build`, and upload them with `kbs`. Keep `rtmr_1` and `rtmr_2` for the platform's Trustee too ([step 8](#8-install-the-agent-toolkit)). They are measurements, not secrets.
-2. **Check `rtmr_2` against the build.** It must equal the value that `make-encrypted-image.sh` printed, also kept in `td-encrypted.secret/rtmr_2.expected` on the preparation host. If it differs, the host didn't boot your initrd: don't approve. The other values are taken as the host presented them ([What you trust](#what-you-trust)).
+2. **Check `rtmr_2` against the build.** It must equal the value that `make-encrypted-image.sh` printed, also kept in `td-encrypted.secret/rtmr_2.expected` on the preparation host (readable by root only: `sudo cat td-encrypted.secret/rtmr_2.expected`). If it differs, the host didn't boot your initrd: don't approve. The other values are taken as the host presented them ([What you trust](#what-you-trust)).
 3. **Bind the key** in your copy of `fde-resource-policy.rego`:
    - in `fde_bindings`, replace `root-0123456789abcdef` with your key id's last part (the script printed it)
    - put `mr_seam`, `mr_td`, `rtmr_0`, `rtmr_1` and `rtmr_2` into the `fde_td_1` block
@@ -385,7 +386,7 @@ bash encrypt-data-disk.sh --yes    # about 18 minutes for 400 GB
 
 It formats the data disk as LUKS2 with integrity (`aes-xts-plain64` + `hmac-sha256`, 4096-byte sectors). The key is 64 random bytes in `/etc/luks/stackdata.key`, on the encrypted root disk. The script mounts the disk on `/data` and bind-mounts the folders of containerd, the kubelet, etcd and the local-path volumes onto it. It moves no data: it stops if one of these folders already holds data, or if containerd, the kubelet or etcd runs. Running it again with `--yes` only opens and mounts the disk. If the format was interrupted, the disk is LUKS but unusable, and the script stops: run `wipefs -a /dev/disk/by-id/virtio-stackdata` (it erases the disk), then run the script again.
 
-containerd, the kubelet and etcd start only when these folders are mounted. If the data disk doesn't open at a later boot, they don't start on empty folders of the root disk. The rest of the boot goes on, so SSH stays reachable; bring the data disk back, then reboot.
+containerd, the kubelet and etcd start only when these folders are mounted. If the data disk doesn't open at a later boot, they don't start on empty folders of the root disk. The rest of the boot goes on, so SSH stays reachable (by design: the data disk's mounts are `nofail`; a boot without the data disk wasn't tested); bring the data disk back, then reboot.
 
 ## 8. Install the Agent Toolkit
 
@@ -443,6 +444,7 @@ Repeat this for every new image.
 | Disk-key Trustee | v0.23.0 release images (digests in `setup-disk-trustee.sh`) under Podman 4.9.3, `kbs-client` v0.23.0 (`564a3ba`), Intel PCS as the collateral service |
 | Platform's Trustee | as in Toolkit Manager's guide (commit `8b0f078`, after v0.23.0) |
 | TD | 64 vCPUs, 256 GB memory, 30 GB root, 400 GB data disk |
+| Platform TCB | `OutOfDate` with Intel: the disk-key Trustee ran with its attestation policy's `OutOfDate` rule on ([step 1](#upload-the-policies-before-any-key-is-stored)) |
 
 All steps of this chapter ran end to end with the helpers as published here, on the setup above: the disk-key Trustee from `setup-disk-trustee.sh`, the uploads of `make-encrypted-image.sh`, the refused first boot and the approval with the step 6 parser, `encrypt-data-disk.sh` with its refusals and its `RequiresMountsFor=` drop-ins, the Agent Toolkit install with the checks of [Intel® TDX](intel-tdx.md#3-check-the-install), and restarts of the TD.
 
