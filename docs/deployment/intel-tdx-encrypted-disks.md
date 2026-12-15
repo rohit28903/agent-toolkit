@@ -272,7 +272,7 @@ Save this as `boot-td.sh` in `td-encrypted/`, make it executable (`chmod +x boot
 set -euo pipefail
 cd "$(dirname "$0")"
 . ./td_boot_params.sh
-NAME=td-agtlk MEM=256G SMP=64 MAC=52:54:00:7d:00:c1
+NAME=td-agtlk MEM=256G SMP=64 MAC=52:54:00:7d:00:c1   # pick a MAC that no other VM on the host uses
 qemu-system-x86_64 \
   -accel kvm -cpu host -m "$MEM" -smp "$SMP" \
   -name "$NAME,process=$NAME,debug-threads=on" \
@@ -294,11 +294,11 @@ echo "started; serial log: $PWD/$NAME-serial.log"
 
 Size the TD as in [Intel® TDX](intel-tdx.md). Tested: 64 vCPUs and 256 GB of memory. Then keep the command fixed: `rtmr_0` covers the TD's virtual hardware, so changing the memory, the vCPU count, the disks or the network card changes the measurements and needs a new approval (step 6). The kernel command line isn't measured in this direct boot.
 
-To stop the TD: `sudo kill "$(sudo cat td-agtlk.pid)"`.
+To stop the TD, power it off from inside: `poweroff` over the `ssh -J` session of [step 7](#7-boot-again-log-in-and-encrypt-the-data-disk). `sudo kill "$(sudo cat td-agtlk.pid)"` stops it at once, like pulling the plug: the next boot then replays the file system journals, and in testing `/boot` didn't mount after it, which stops the install's attestation check (it reads the kernel configuration in `/boot`).
 
 ## 6. Approve the image's measurements
 
-The first boot is refused: Trustee doesn't know the image yet. The serial log `td-agtlk-serial.log` shows the refusal (`PolicyDeny`), and the TD stops. Read the TD's values from the AS log and approve them:
+The first boot is refused: Trustee doesn't know the image yet. The serial log `td-agtlk-serial.log` (readable by root: QEMU runs as root) shows the refusal (`PolicyDeny`), and the TD stops. Read the TD's values from the AS log and approve them:
 
 1. **Read the values** on the Trustee host. The AS logs one `claims = {…}` line per attestation, as JSON. This prints the fields you need from the latest one:
 
@@ -314,7 +314,7 @@ The first boot is refused: Trustee doesn't know the image yet. The serial log `t
    EOF
    ```
 
-   With Docker, use `sudo docker logs`. Check the boot time against the log line's timestamp, so that you approve your TD and not another one.
+   With Docker, use `sudo docker logs`. Check the boot time against the log line's timestamp, allowing for a clock difference between the two hosts, so that you approve your TD and not another one.
 
    Copy the printed lines to the preparation host: the next steps edit your policy file and `refvals.json` there, in `~/td-build`, and upload them with `kbs`. Keep `rtmr_1` and `rtmr_2` for the platform's Trustee too ([step 8](#8-install-the-agent-toolkit)). They are measurements, not secrets.
 2. **Check `rtmr_2` against the build.** It must equal the value that `make-encrypted-image.sh` printed, also kept in `td-encrypted.secret/rtmr_2.expected` on the preparation host. If it differs, the host didn't boot your initrd: don't approve. The other values are taken as the host presented them ([What you trust](#what-you-trust)).
@@ -356,7 +356,7 @@ Approve again whenever the measurements change:
 Boot the TD again (`sudo ./boot-td.sh`). The serial log shows `Successfully retrieved k_rfs from Trustee KBS` and `LUKS device opened successfully`. Find the TD's address on the TDX host:
 
 ```bash
-sudo virsh net-dhcp-leases default      # the row with MAC 52:54:00:7d:00:c1
+sudo virsh net-dhcp-leases default      # your MAC, hostname tdx-guest (the initramfs takes a lease of its own first)
 ```
 
 On your workstation, pin the TD's host key from step 3 and log in through the host:
@@ -393,7 +393,7 @@ Install the platform and the Agent Toolkit inside the TD as in [Intel® TDX](int
 
 **First approve the encrypted TD in the platform's Trustee.** That Trustee checks `RTMR1` and `RTMR2` against the reference values of the basic TD. The encrypted TD boots FDE's kernel and initrd directly, so its values differ, and the install's attestation would fail. On the platform's Trustee host:
 
-1. Add this image's `rtmr_1` and `rtmr_2`, printed in [step 6](#6-approve-the-images-measurements), to `kbs/data/reference-values/reference_value/rtmr_1` and `rtmr_2`, as additional entries in `value`. Keep the values that are there, the basic TD's:
+1. Add this image's `rtmr_1` and `rtmr_2`, printed in [step 6](#6-approve-the-images-measurements), to `kbs/data/reference-values/reference_value/rtmr_1` and `rtmr_2`, as additional entries in `value`, unless a value is there already (in testing, two encrypted images on the same firmware had the same `rtmr_1`). Keep the values that are there, the basic TD's:
 
    ```json
    "value": ["<rtmr_1 of the basic TD>", "<rtmr_1 of the encrypted TD>"]
