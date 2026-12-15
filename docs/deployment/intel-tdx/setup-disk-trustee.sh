@@ -178,23 +178,24 @@ K=$DIR/keys
 AS_KEYS=(-v "$K/token.key:$U/token.key:ro,z" -v "$K/token-cert-chain.pem:$U/token-cert-chain.pem:ro,z")
 KBS_KEYS=(-v "$K/kbs.key:$U/kbs.key:ro,z" -v "$K/kbs.crt:$U/kbs.crt:ro,z"
   -v "$K/token-cert-chain.pem:$U/token-cert-chain.pem:ro,z" -v "$K/admin.pub:$U/admin.pub:ro,z")
-"$CTR" run -d --name "$N-rvps" --network "$N-net" --restart unless-stopped -e RUST_LOG=info \
+"$CTR" run -d --name "$N-rvps" --network "$N-net" --restart always -e RUST_LOG=info \
   -v "$DIR/config/rvps.json:/etc/rvps.json:ro,Z" \
   -v "$DIR/data/rvps:/opt/confidential-containers/attestation-service/reference_values:Z" \
   "$IMG_RVPS" rvps --config /etc/rvps.json --address 0.0.0.0:50003 >/dev/null
-"$CTR" run -d --name "$N-as" --network "$N-net" --restart unless-stopped -e "RUST_LOG=$AS_LOG" \
+"$CTR" run -d --name "$N-as" --network "$N-net" --restart always -e "RUST_LOG=$AS_LOG" \
   "${PROXY[@]}" -e "no_proxy=$NP" -e "NO_PROXY=$NP" \
   -v "$DIR/config/as-config.json:/etc/attestation-service/config.json:ro,Z" \
   "${AS_KEYS[@]}" \
   -v "$DIR/data/as:/opt/confidential-containers/attestation-service:Z" \
   "$IMG_AS" grpc-as --socket 0.0.0.0:50004 --config-file /etc/attestation-service/config.json >/dev/null
-"$CTR" run -d --name "$N-kbs" --network "$N-net" --restart unless-stopped -e RUST_LOG=info \
+"$CTR" run -d --name "$N-kbs" --network "$N-net" --restart always -e RUST_LOG=info \
   -p "$PORT:8080" \
   -v "$DIR/config/kbs-config.toml:/etc/kbs/kbs-config.toml:ro,Z" \
   "${KBS_KEYS[@]}" \
   -v "$DIR/data/kbs:/opt/confidential-containers/kbs/repository:Z" \
   "$IMG_KBS" /usr/local/bin/kbs --config-file /etc/kbs/kbs-config.toml >/dev/null
-# podman starts --restart containers after a reboot only with this unit
+# podman starts --restart containers after a reboot only with this unit, and Podman 4.9 (Ubuntu 24.04) only those
+# with "always": its podman-restart.service filters on restart-policy=always and skips "unless-stopped"
 [ "$CTR" != podman ] || systemctl enable --now podman-restart.service >/dev/null 2>&1 || true
 
 echo "== waiting for the KBS"
