@@ -33,7 +33,7 @@ DONE=/etc/luks/stackdata.formatted   # written only after luksFormat (with its i
 
 echo "== TD check"
 [ -c /dev/tdx_guest ] || { echo "no /dev/tdx_guest: not an Intel TDX TD" >&2; exit 1; }
-[[ $(findmnt -no SOURCE /) == /dev/mapper/* ]] || { echo "root is not on an encrypted device: stop" >&2; exit 1; }
+[ "$(lsblk -no TYPE "$(findmnt -no SOURCE /)" 2>/dev/null | head -1)" = crypt ] || { echo "root is not on an encrypted (dm-crypt) device: stop" >&2; exit 1; }
 [ -e "$DEV" ] || { echo "data disk not found: $DEV" >&2; lsblk >&2; exit 1; }
 DIRS="/var/lib/containerd /var/lib/kubelet /var/lib/etcd /opt/local-path-provisioner"
 UNITS="containerd.service kubelet.service etcd.service"

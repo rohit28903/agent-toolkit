@@ -97,6 +97,9 @@ if [ ! -s kbs.crt ]; then
   openssl req -new -nodes -newkey rsa:3072 -keyout kbs.key -subj "/CN=$HOST" -out kbs.csr
   openssl x509 -req -days 365 -in kbs.csr -CA kbs-ca.crt -CAkey kbs-ca.key -CAcreateserial -extfile kbs.ext -out kbs.crt 2>/dev/null
 fi
+for f in admin.key admin.pub admin-token token.key token-ca.key token-cert-chain.pem kbs-ca.key kbs-ca.crt kbs.key kbs.crt; do
+  [ -s "$f" ] || { echo "keys/$f is missing while files made with it exist: delete the files of its group in $DIR/keys (admin.*, token*, kbs-ca.*, or kbs.*) and run again" >&2; exit 1; }
+done
 grep -q "does match" <<<"$(openssl x509 -in kbs.crt -noout "${CHECK[@]}")" \
   || { echo "keys/kbs.crt was made for another host: delete $DIR/keys/kbs.crt and kbs.key, then run again" >&2; exit 1; }
 chmod 600 admin.key admin-token token.key token-ca.key kbs.key kbs-ca.key

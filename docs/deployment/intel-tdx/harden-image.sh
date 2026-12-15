@@ -131,6 +131,7 @@ virt-customize -q -a "$OUT" \
   --run-command 'rm -f /etc/ssh/ssh_host_* && ssh-keygen -A' \
   --run-command 'systemctl disable ssh.socket && systemctl enable ssh.service' \
   --run-command 'for u in serial-getty@.service getty@.service console-getty.service container-getty@.service; do ln -sf /dev/null /etc/systemd/system/$u; done' \
+  --run-command 'ln -sf /dev/null /etc/systemd/system/debug-shell.service && ln -sf /dev/null /etc/systemd/system/qemu-guest-agent.service' \
   --upload "$T/no-fw-cfg.conf:/etc/modprobe.d/no-fw-cfg.conf" \
   --mkdir /etc/agtlk \
   --upload "$T/td-input.nft:/etc/agtlk/td-input.nft" \
@@ -142,14 +143,15 @@ virt-customize -q -a "$OUT" \
 virt-cat -a "$OUT" /etc/ssh/ssh_host_ed25519_key.pub > "$OUT.ssh_host_ed25519_key.pub"
 
 echo "== check (inside the image)"
-# fails if any account still has a password, or if the user tdx is still there
+# fails if any account still has a password (or an empty one), or if the user tdx is still there
 virt-cat -a "$OUT" /etc/shadow | awk -F: '
-  $1=="root"||$1=="tdx" {print $1, "password field:", ($2 ~ /^\$/ ? "HAS-PASSWORD" : $2)}
+  $1=="root"||$1=="tdx" {print $1, "password field:", ($2 ~ /^\$/ ? "HAS-PASSWORD" : ($2 == "" ? "EMPTY" : $2))}
   $2 ~ /^\$/ {print "account with a password: " $1 > "/dev/stderr"; bad=1}
+  $2 == "" {print "account with an empty password: " $1 > "/dev/stderr"; bad=1}
   $1=="tdx" {print "the user tdx is still there" > "/dev/stderr"; bad=1}
   END {exit bad}' || { echo "check failed: $OUT is not hardened; delete it" >&2; exit 1; }
 echo "sudoers.d: $(virt-ls -a "$OUT" /etc/sudoers.d/ | tr '\n' ' ')"
-virt-ls -l -a "$OUT" /etc/systemd/system/ | awk '$1 ~ /^l/ && /getty|cloud-/{print $NF, $(NF-2)}'
+virt-ls -l -a "$OUT" /etc/systemd/system/ | awk '$1 ~ /^l/ && /getty|cloud-|debug-shell|guest-agent/{print $NF, $(NF-2)}'
 virt-cat -a "$OUT" /root/.ssh/authorized_keys | awk '{print "authorized key:", $1, $3}'
 echo "TD host key: $(ssh-keygen -lf "$OUT.ssh_host_ed25519_key.pub")"
 echo "host key file for your known_hosts: $OUT.ssh_host_ed25519_key.pub"
