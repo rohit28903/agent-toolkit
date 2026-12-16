@@ -22,7 +22,7 @@ Usage: setup-disk-trustee.sh <kbs-host>
   Run as root on the Trustee host (sudo -E keeps the proxy settings). Environment:
     TRUSTEE_DIR  keys, configuration and data (default: /opt/disk-trustee)
     KBS_PORT     the KBS's HTTPS port on the host (default: 8443)
-    CTR          podman (default, tested) or docker
+    CTR          podman (default) or docker
     AS_LOG       info (default) or debug: debug logs each TD's measurements (needed to approve a new image)
     PCS_URL      the TDX collateral service (default: Intel PCS, https://api.trustedservices.intel.com/sgx/certification/v4/)
     https_proxy  passed to the AS for PCS_URL, if set

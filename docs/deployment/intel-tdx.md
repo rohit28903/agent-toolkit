@@ -23,7 +23,7 @@ The TD is the only Kubernetes node. Everything on it, including the agent sandbo
 ## Before you start
 
 1. Prepare the host, the TD, and Trustee with [Intel® TDX attestation with an external Trustee](https://github.com/intel/toolkit-manager/blob/main/docs/configuration/tdx-attestation.md). Intel TDX needs a bare-metal host; nested virtualization is not supported.
-2. Size the TD for the stack. This setup was tested with an Ubuntu 24.04 TD built and started with Canonical's tools ([canonical/tdx](https://github.com/canonical/tdx), `run_td`): **64 vCPUs and 256 GB of memory**. The [Prerequisites](../getting-started/prerequisites.md) apply to the TD as they would to a server, including the disk space.
+2. Size the TD for the stack and the models you plan to run, for example an Ubuntu 24.04 TD built and started with Canonical's tools ([canonical/tdx](https://github.com/canonical/tdx), `run_td`) with 64 vCPUs and 256 GB of memory. The [Prerequisites](../getting-started/prerequisites.md) apply to the TD as they would to a server, including the disk space.
 3. Inside the TD, follow the [single-node quickstart](../getting-started/quickstart.md) up to `install`. The TD is the one host.
 
 ## 1. Settings
@@ -41,11 +41,15 @@ kubernetes_cpu_policy: "nri-balloons"   # the default: leave it
 `tdx_enabled` and `kbs_address` are explained in the [Toolkit Manager guide](https://github.com/intel/toolkit-manager/blob/main/docs/configuration/tdx-attestation.md). Keep the default CPU policy, `nri-balloons`: it pins each model to its own CPUs, which model serving needs.
 
 > [!WARNING]
-> Do not switch to `kubernetes_cpu_policy: best-effort` for TDX. Without CPU pinning, each vLLM pod sees all CPUs of the TD under a small CPU quota, starts far more threads than it can run, and is throttled. Measured in a 64-vCPU TD: the guard model took 17–41 s per prompt with `best-effort` and 0.7 s with `nri-balloons`. With the default guardrail on, every chat goes through the guard model first, so chats slow down the same way.
+> Do not switch to `kubernetes_cpu_policy: best-effort` for TDX. Without CPU pinning, each vLLM pod sees all CPUs of the TD under a small CPU quota, starts far more threads than it can run, and is throttled: its responses become many times slower. With the guardrail on (the default), every chat goes through the guard model first, so every chat slows down.
 
-### `env/local/models.yaml`: give the coder model a fixed CPU count
+### `env/local/models.yaml`: give each model a fixed CPU count
 
-Set `cpu: 32` on the default chat model, `qwen2-5-coder-14b`, instead of `cpu: auto`:
+Under `nri-balloons`, [`cpu: auto`](https://github.com/intel/inference-toolkit/blob/main/docs/configuration/catalog.md#cpu-auto) gives a model the free CPUs of one NUMA node. A TD started the standard way shows **one NUMA node**, whatever the host has, so a model with `cpu: auto` gets almost every free CPU of the TD. The pods installed after it then can't be scheduled ("Insufficient cpu"), and the install fails at the sandbox step.
+
+So give every model you deploy in the TD a fixed `cpu` value instead of `auto`. This includes the default chat model `qwen2-5-coder-14b` (in `llm_services_autodeploy_models`), which comes with `cpu: auto`. Models that already have a fixed value, such as the guard model `qwen3guard`, keep it. Choose the values so that all models together leave room for the rest of the stack; the balloons policy also keeps some CPUs for the system (see [Limits](#limits-and-pitfalls)).
+
+For example, for the default chat model in a TD with 64 vCPUs:
 
 ```yaml
   - name: qwen2-5-coder-14b
@@ -57,14 +61,10 @@ Set `cpu: 32` on the default chat model, `qwen2-5-coder-14b`, instead of `cpu: a
 
 Change only the `cpu` line; keep the other fields as `init` wrote them.
 
-**Why.** Under `nri-balloons`, [`cpu: auto`](https://github.com/intel/inference-toolkit/blob/main/docs/configuration/catalog.md#cpu-auto) gives a model the free CPUs of one NUMA node. A TD started the standard way shows **one NUMA node**, whatever the host has, so `auto` gives the coder every free CPU of the TD (42 of 64 in the test). The node's CPU requests then reach about 99.9 %, the `sandbox-router` pods installed after the models stay `Pending` ("Insufficient cpu"), and the install fails at the sandbox step. With `cpu: 32` the install completes and there is room for the rest of the stack.
-
-In a TD of another size, choose a value that leaves room for the rest of the stack; 32 of 64 vCPUs is the tested value. If you deploy other models with `cpu: auto`, give them a fixed `cpu` too.
-
-**Already installed with `cpu: auto`?** A deployed model keeps its CPU count when you re-run the install. Undeploy the coder first, then install again:
+**Already deployed with `cpu: auto`?** A deployed model keeps its CPU count when you re-run the install. Undeploy it, then deploy it again: the install redeploys the models in `llm_services_autodeploy_models`; deploy others with `./model-manager deploy <model>`.
 
 ```bash
-./model-manager undeploy qwen2-5-coder-14b
+./model-manager undeploy <model>
 ./toolkit_manager.sh install agent-toolkit
 ```
 
@@ -120,10 +120,9 @@ The basic setup on this page protects the TD's memory. It does not protect the T
 
 | Topic | What happens | What to do |
 |---|---|---|
-| First chat after a model starts | Takes about 95–110 s (model warm-up). Later chats took 5.6–8.4 s for 27–40 tokens in a 64-vCPU TD with the coder at 32 CPUs | Send one warm-up request after install or after a model restarts |
-| Timing tests | LiteLLM can answer a repeated prompt from its cache, in well under a second | Use a different prompt for each timed request |
-| Small TDs with `nri-balloons` | The balloons policy keeps some CPUs for the system and needs at least 16 CPUs left for workloads on each node. A 16-vCPU TD fails with "Insufficient CPUs remaining for workloads: 4 (minimum 16 required)" | Give each TD at least about 20 vCPUs; 64 is the tested size |
-| Models deployed before `nri-balloons` | A model deployed while another CPU policy was active keeps running unpinned after you switch to `nri-balloons` | Undeploy and deploy the model again (as for `cpu: auto` above) |
+| First chat after a model starts | Can take a minute or two (model warm-up); later chats are much faster | Send one warm-up request after install or after a model restarts |
+| Small TDs with `nri-balloons` | The balloons policy keeps CPUs for the system (12 vCPUs in a TD without SMT, the usual case; with SMT, all sibling threads) and needs at least 16 left for workloads on each node. Otherwise the install fails with "Insufficient CPUs remaining for workloads" | Give each TD at least 28 vCPUs without SMT, plus what your models need |
+| Models deployed before `nri-balloons` | A model deployed while another CPU policy was active keeps running unpinned after you switch to `nri-balloons` | Undeploy and deploy the model again (as in [Settings](#envlocalmodelsyaml-give-each-model-a-fixed-cpu-count)) |
 | NUMA | The TD shows one NUMA node. On host kernel 6.8 the TD's memory can be placed on any host NUMA node, not necessarily near the vCPUs that use it. A TD that spans several host NUMA nodes can run models slower than on bare metal | Performance only; protection is not affected |
 | Docker Hub pull limit | Anonymous pulls from Docker Hub are rate-limited per public IP address. Behind a shared proxy, image pulls fail with `429 Too Many Requests` | Log in to Docker Hub, or pull through a registry mirror. With Toolkit Manager building Kubernetes, set Kubespray's `containerd_registries_mirrors` in `env/local/kubespray_extra.yml` before the first install (example below) |
 | Trustee behind a proxy | The attestation pod uses the cluster's proxy settings. If Trustee is reachable only directly, attestation fails | Add the Trustee host to `no_proxy` ([Corporate proxy](proxy.md)) |

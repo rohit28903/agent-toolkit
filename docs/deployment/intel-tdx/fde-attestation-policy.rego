@@ -76,7 +76,7 @@ configuration := 2 if {
 tcb_ok if input.tdx.tcb_status == "UpToDate"
 
 # If Intel reports your platform's TCB as OutOfDate and you accept that until you update it, allow it from a
-# TCB date you choose (the tested node used such an exception). Remove the rule when the platform is updated.
+# TCB date you choose. Remove the rule when the platform is updated.
 # tcb_ok if {
 # 	input.tdx.tcb_status == "OutOfDate"
 # 	time.parse_rfc3339_ns(input.tdx.tcb_date) >= time.parse_rfc3339_ns("<YYYY-MM-DD>T00:00:00Z")

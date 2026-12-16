@@ -7,22 +7,22 @@ This chapter is optional. It builds on [Intel® TDX](intel-tdx.md), where Kubern
 - **Encrypted disks.** The TD's root disk is encrypted with Intel's [Full Disk Encryption (FDE) tool](https://github.com/intel/confidential-computing.tee.tools/tree/main/full-disk-encryption). Its key is held by a Trustee for the disk keys and released only to a TD that passes attestation with this image's measurements. The TD then encrypts its own data disk with a key that never leaves the TD.
 - **No host logins.** No passwords, no console logins, no cloud-init, and SSH only with your own key. The host only relays your encrypted SSH session.
 
-It takes about 1 hour beyond the basic setup. A full build, from the base image to a working Agent Toolkit, took about 2.5 hours in testing.
+It takes about 1 hour beyond the basic setup; a full build, from the base image to a working Agent Toolkit, takes about 2.5 hours.
 
 ## What this protects and what it doesn't
 
 The host is the server operator: whoever has root on the machine that runs the TD.
 
-| Can the host … | Memory encryption only | With this chapter | Tested |
-|---|---|---|---|
-| read the TD's memory? | no | no | 0 hits of a marker in 257 GB of the TD's process memory |
-| read the disk files? | **yes** | no, except through the known gap | the same marker: 200 hits on a plain TD's disk; 0 hits in the encrypted root (30 GB) and data disk (400 GB) |
-| change disk sectors without notice? | yes | no, except through the known gap and except putting back an older copy of a sector: integrity checks turn a changed sector into a read error | – |
-| log in (SSH keys on the host, passwords, serial console)? | **yes** | no, except through the known gap | every private key found on the host refused, no password method offered, no console prompt |
-| boot a changed initrd to get the disk key? | – | no: Trustee refuses the key | refused |
-| **boot its own kernel or kernel command line with the genuine initrd, and get the key?** | – | **yes: the known gap** | key released |
-| roll a disk back to an older copy of itself? | yes | yes | – |
-| stop the TD, or deny it CPU, network or disk? | yes | yes | – |
+| Can the host … | Memory encryption only | With this chapter |
+|---|---|---|
+| read the TD's memory? | no | no |
+| read the disk files? | **yes** | no, except through the known gap |
+| change disk sectors without notice? | yes | no, except through the known gap and except putting back an older copy of a sector: integrity checks turn a changed sector into a read error |
+| log in (SSH keys on the host, passwords, serial console)? | **yes** | no, except through the known gap |
+| boot a changed initrd to get the disk key? | – | no: Trustee refuses the key |
+| **boot its own kernel or kernel command line with the genuine initrd, and get the key?** | – | **yes: the known gap** |
+| roll a disk back to an older copy of itself? | yes | yes |
+| stop the TD, or deny it CPU, network or disk? | yes | yes |
 
 ### The known gap
 
@@ -30,7 +30,7 @@ Canonical's TDX firmware (`OVMF.tdx.fd` from `ovmf 2024.02-3+tdx1.0`) does not m
 
 From there the host can read and change both disks (the data disk's key, `/etc/luks/stackdata.key`, is on the root disk) and add its own logins. So against such a host, `panic=-1`, the masked consoles and the SSH rules don't help either.
 
-Closing this gap needs a firmware that measures the kernel and command line in direct boot. This guide doesn't ship one yet. Until then, this chapter protects:
+Closing this gap needs a firmware that measures the kernel and command line in direct boot. This guide doesn't provide one, so this chapter protects:
 
 - the disks against a host that copies the disk files
 - the disk key against a changed initrd or firmware
@@ -45,9 +45,9 @@ It doesn't protect against a host that boots its own kernel or command line.
   - `rtmr_2` (the initrd) can be checked against your build: `make-encrypted-image.sh` computes it.
   - `mr_seam` (the TDX module), `mr_td` (the firmware), `rtmr_0` (the firmware's configuration and the TD's virtual hardware) and `rtmr_1` can't be checked against the build with this guide's tools. You trust that the host booted the TD as built for that first boot.
   - `mr_seam`, `mr_td` and `rtmr_1` change only with a new TDX module or firmware: compare them with the values of TDs you approved before on the same host.
-- **systemd's confidential-VM check.** systemd 255 in the TD can read system credentials, such as SSH keys or `tmpfiles` rules, from SMBIOS tables. The host sets them, and attestation doesn't measure them. systemd skips them in a confidential VM (it detects Intel TDX). This guide relies on that check, which wasn't tested live. The other such channel, `fw_cfg`, is closed by `harden-image.sh`.
+- **systemd's confidential-VM check.** systemd 255 in the TD can read system credentials, such as SSH keys or `tmpfiles` rules, from SMBIOS tables. The host sets them, and attestation doesn't measure them. systemd skips them in a confidential VM (it detects Intel TDX). This guide relies on that systemd behaviour and doesn't check it itself. The other such channel, `fw_cfg`, is closed by `harden-image.sh`.
 
-The Agent Toolkit works the same inside the encrypted TD. Chat responses were from about as fast to about 15 % slower in testing (two encrypted TDs): the integrity-checked disks cost time, and the models load from the data disk.
+The Agent Toolkit works the same inside the encrypted TD. Responses can be somewhat slower: the integrity-checked disks cost time, and the models load from the data disk.
 
 ## How it works
 
@@ -59,7 +59,7 @@ The Agent Toolkit works the same inside the encrypted TD. Chat responses were fr
 
 The first boot of every new image is refused, because Trustee doesn't know its measurements yet. You read them from Trustee's log and approve them ([step 6](#6-approve-the-images-measurements)).
 
-The platform's evaluation Trustee isn't made HTTPS: its attestation pod can't take a CA certificate today. Its attestation at install time checks that the stack runs in a genuine TD. It is a check against misconfiguration, not a control against a malicious host: nothing depends on its test resource. The control is the disk key, and it comes only from the disk-key Trustee.
+The platform's evaluation Trustee isn't made HTTPS: its attestation pod can't take a CA certificate. Its attestation at install time checks that the stack runs in a genuine TD. It is a check against misconfiguration, not a control against a malicious host: nothing depends on its test resource. The control is the disk key, and it comes only from the disk-key Trustee.
 
 ## Before you start
 
@@ -70,7 +70,7 @@ The platform's evaluation Trustee isn't made HTTPS: its attestation pod can't ta
   - `libguestfs-tools`, `qemu-utils`, `openssl` and `git`
   - the disk key is made here. FDE takes the key on its command line, which every local user can read in `/proc`. So use a host with no other users, or hide other users' processes (`sudo mount -o remount,hidepid=invisible /proc`)
 - **A Trustee host for the disk keys:**
-  - Podman with its `netavark` network backend (tested), or Docker. The three containers find each other by name, which Podman's older CNI backend doesn't provide: the script checks `podman info --format '{{.Host.NetworkBackend}}'` and stops otherwise
+  - Podman with its `netavark` network backend, or Docker. The three containers find each other by name, which Podman's older CNI backend doesn't provide: the script checks `podman info --format '{{.Host.NetworkBackend}}'` and stops otherwise
   - reachable from the TD's network at every boot, on the KBS port (8443 by default). Allow that port only from the TDX host's address (the TD's traffic leaves through it) and your admin host. Ports that Podman or Docker publish can bypass `ufw` and similar host firewalls: check the effective rules, or filter in the network in front of the host
   - able to reach Intel's PCS (or your PCCS) for the quote collateral
   - `python3`, to read the TD's values in step 6
@@ -108,8 +108,6 @@ cd trustee && git checkout v0.23.0
 cargo build --release -p kbs-client --no-default-features --features tdx-attester
 export KBS_CLIENT=$PWD/target/release/kbs-client
 ```
-
-This is the tested build: it ran in the `rust:1.95-bookworm` container.
 
 ### Start Trustee
 
@@ -169,7 +167,7 @@ kbs set-resource-policy --policy-file "$RESOURCE_POLICY"
 
 ## 2. Build Intel's FDE tool and the base image
 
-On the preparation host, follow the FDE guide's [preparation steps](https://github.com/intel/confidential-computing.tee.tools/tree/main/full-disk-encryption#prepare-uefi-firmware-and-td-image-on-preparation-host-and-workload-host) up to and including the base image: its dependencies, the FDE binaries, and Canonical's TD image. Use the tested commit `2a59d82`. Don't run `fde-encrypt_image.sh` or `fde-kbs-store-key` yourself: step 4 does that part. In short:
+On the preparation host, follow the FDE guide's [preparation steps](https://github.com/intel/confidential-computing.tee.tools/tree/main/full-disk-encryption#prepare-uefi-firmware-and-td-image-on-preparation-host-and-workload-host) up to and including the base image: its dependencies, the FDE binaries, and Canonical's TD image. Use commit `2a59d82`, the version these steps are written for. Don't run `fde-encrypt_image.sh` or `fde-kbs-store-key` yourself: step 4 does that part. In short:
 
 ```bash
 git clone https://github.com/intel/confidential-computing.tee.tools.git fde
@@ -293,9 +291,9 @@ qemu-system-x86_64 \
 echo "started; serial log: $PWD/$NAME-serial.log"
 ```
 
-Size the TD as in [Intel® TDX](intel-tdx.md). Tested: 64 vCPUs and 256 GB of memory. Then keep the command fixed: `rtmr_0` covers the TD's virtual hardware, so changing the memory, the vCPU count, the disks or the network card changes the measurements and needs a new approval (step 6). The kernel command line isn't measured in this direct boot.
+Size the TD as in [Intel® TDX](intel-tdx.md) (the command above uses 64 vCPUs and 256 GB of memory as an example). Then keep the command fixed: `rtmr_0` covers the TD's virtual hardware, so changing the memory, the vCPU count, the disks or the network card changes the measurements and needs a new approval (step 6). The kernel command line isn't measured in this direct boot.
 
-To stop the TD, power it off from inside: `poweroff` over the `ssh -J` session of [step 7](#7-boot-again-log-in-and-encrypt-the-data-disk). `sudo kill "$(sudo cat td-agtlk.pid)"` stops it at once, like pulling the plug: the next boot then replays the file system journals, and in testing `/boot` didn't mount after it, which stops the install's attestation check (it reads the kernel configuration in `/boot`).
+To stop the TD, power it off from inside: `poweroff` over the `ssh -J` session of [step 7](#7-boot-again-log-in-and-encrypt-the-data-disk). `sudo kill "$(sudo cat td-agtlk.pid)"` stops it at once, like pulling the plug: the next boot then replays the file system journals, and `/boot` can fail to mount, which stops the install's attestation check (it reads the kernel configuration in `/boot`).
 
 ## 6. Approve the image's measurements
 
@@ -386,7 +384,7 @@ bash encrypt-data-disk.sh --yes    # about 18 minutes for 400 GB
 
 It formats the data disk as LUKS2 with integrity (`aes-xts-plain64` + `hmac-sha256`, 4096-byte sectors). The key is 64 random bytes in `/etc/luks/stackdata.key`, on the encrypted root disk. The script mounts the disk on `/data` and bind-mounts the folders of containerd, the kubelet, etcd and the local-path volumes onto it. It moves no data: it stops if one of these folders already holds data, or if containerd, the kubelet or etcd runs. Running it again with `--yes` only opens and mounts the disk. If the format was interrupted, the disk is LUKS but unusable, and the script stops: run `wipefs -a /dev/disk/by-id/virtio-stackdata` (it erases the disk), then run the script again.
 
-containerd, the kubelet and etcd start only when these folders are mounted. If the data disk doesn't open at a later boot, they don't start on empty folders of the root disk. The rest of the boot goes on, so SSH stays reachable (by design: the data disk's mounts are `nofail`; a boot without the data disk wasn't tested); bring the data disk back, then reboot.
+containerd, the kubelet and etcd start only when these folders are mounted. If the data disk doesn't open at a later boot, they don't start on empty folders of the root disk. The rest of the boot goes on, because the data disk's mounts are `nofail` (systemd can first wait about 90 s for the missing disk), so SSH should stay reachable; bring the data disk back, then reboot.
 
 ## 8. Install the Agent Toolkit
 
@@ -394,7 +392,7 @@ Install the platform and the Agent Toolkit inside the TD as in [Intel® TDX](int
 
 **First approve the encrypted TD in the platform's Trustee.** That Trustee checks `RTMR1` and `RTMR2` against the reference values of the basic TD. The encrypted TD boots FDE's kernel and initrd directly, so its values differ, and the install's attestation would fail. On the platform's Trustee host:
 
-1. Add this image's `rtmr_1` and `rtmr_2`, printed in [step 6](#6-approve-the-images-measurements), to `kbs/data/reference-values/reference_value/rtmr_1` and `rtmr_2`, as additional entries in `value`, unless a value is there already (in testing, two encrypted images on the same firmware had the same `rtmr_1`). Keep the values that are there, the basic TD's:
+1. Add this image's `rtmr_1` and `rtmr_2`, printed in [step 6](#6-approve-the-images-measurements), to `kbs/data/reference-values/reference_value/rtmr_1` and `rtmr_2`, as additional entries in `value`, unless a value is there already (images on the same firmware and TDX module share `rtmr_1`). Keep the values that are there, the basic TD's:
 
    ```json
    "value": ["<rtmr_1 of the basic TD>", "<rtmr_1 of the encrypted TD>"]
@@ -444,9 +442,6 @@ Repeat this for every new image.
 | Disk-key Trustee | v0.23.0 release images (digests in `setup-disk-trustee.sh`) under Podman 4.9.3, `kbs-client` v0.23.0 (`564a3ba`), Intel PCS as the collateral service |
 | Platform's Trustee | as in Toolkit Manager's guide (commit `8b0f078`, after v0.23.0) |
 | TD | 64 vCPUs, 256 GB memory, 30 GB root, 400 GB data disk |
-| Platform TCB | `OutOfDate` with Intel: the disk-key Trustee ran with its attestation policy's `OutOfDate` rule on ([step 1](#upload-the-policies-before-any-key-is-stored)) |
-
-All steps of this chapter ran end to end with the helpers as published here, on the setup above: the disk-key Trustee from `setup-disk-trustee.sh`, the uploads of `make-encrypted-image.sh`, the refused first boot and the approval with the step 6 parser, `encrypt-data-disk.sh` with its refusals and its `RequiresMountsFor=` drop-ins, the Agent Toolkit install with the checks of [Intel® TDX](intel-tdx.md#3-check-the-install), and restarts of the TD.
 
 ---
 

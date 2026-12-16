@@ -76,12 +76,12 @@ if ! grep -qE '(^|,)hidepid=(2|invisible)(,|$)' <<<"$(findmnt -no OPTIONS /proc)
   exit 1
 fi
 FDE_REV=$(git -c safe.directory='*' -C "$FDE_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
-[ "$FDE_REV" = 2a59d82 ] || echo "note: the FDE tool is at $FDE_REV; this script was tested with 2a59d82" >&2
+[ "$FDE_REV" = 2a59d82 ] || echo "note: the FDE tool is at $FDE_REV; this script is written for 2a59d82" >&2
 
 # 1. key and key id (kept; reused when the script runs again with the same SECRET_DIR)
 mkdir -p "$OUT"
 (umask 077; mkdir -p "$SECRET_DIR"); chmod 700 "$SECRET_DIR"
-# 128 hex digits and a newline (the tested format): FDE gets the digits, Trustee stores the file as it is
+# 128 hex digits and a newline: FDE gets the digits, Trustee stores the file as it is
 [ -s "$SECRET_DIR/k_rfs.hex" ] || (umask 077; openssl rand -hex 64 > "$SECRET_DIR/k_rfs.hex")
 [ -s "$SECRET_DIR/key_id" ] || echo "agtlk/fde/root-$(openssl rand -hex 8)" > "$SECRET_DIR/key_id"
 ID=$(cat "$SECRET_DIR/key_id")
